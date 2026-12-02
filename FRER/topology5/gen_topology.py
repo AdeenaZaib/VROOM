@@ -73,6 +73,25 @@ FRER_STREAMS = [
 # overriding the configured entry, so both brake copies leave swFL toward swC and the long
 # member never exists (seen in the first 03c test run).
 FRER_PIN_ALL_FLOWS = True
+# Benign variability for the FRER configs  [03c step 5]. 03b's Baseline is untouched.
+# Without it the benign FRER skew is exactly constant (std 0 in every zone, step 5 part 1):
+# all flows are strictly periodic, all start at t=0, and the corner streams share no links
+# with other traffic. Then any suppression or delay is trivially visible within one zone and
+# every seed gives identical FRER data. With this on:
+#   A. every app starts at a random phase in [0, 1 ms)
+#   B. random best-effort cross traffic on the FRER paths: one DOWNLINK flow per corner zone
+#      (centralCompute -> zone controller) and two UPLINK flows on zone C's two paths
+#      (mirror cameras -> infotainmentHU); 200-1400 B, exponential inter-arrival
+#   C. its mean interval shrinks with the repetition (seed) number: rep 0/1/2 = 300/150/100 us
+#      (~21/43/64 Mbit/s per flow), a run-level load factor shared by all zones
+FRER_VARIABILITY = True
+BE_LOAD = "exponential(300us / (1 + ${repetition}))"
+BE_SIZE = "1B * intuniform(200, 1400)"
+BE_FLOWS = [("centralCompute", f"zc{z}", 3000 + i, BE_SIZE, BE_LOAD, f"{z} downlink best-effort")
+            for i, z in enumerate(["FL", "FR", "RL", "RR"], start=1)]
+BE_FLOWS += [("cameraMirrorL", "infotainmentHU", 3005, BE_SIZE, BE_LOAD, "C uplink best-effort (via swFL->swC)"),
+             ("cameraMirrorR", "infotainmentHU", 3006, BE_SIZE, BE_LOAD, "C uplink best-effort (via swFR->swC)")]
+
 # Ring link cut for the optional zero-loss demo (Frer_Ring_LinkCut). swFL-swFR carries no gPTP
 # (not in the sync tree), so only the long members of zones FL, FR and C lose their path.
 FRER_CUT_LINK = ("swFL", "swFR")
@@ -361,6 +380,10 @@ for s in frer:
     if s["in_flows"]: continue
     extra[s["talker"]].append(("source", s))
     extra[s["listener"]].append(("sink", s))
+if FRER_VARIABILITY:
+    for src, dst, port, plen, interval, note in BE_FLOWS:
+        d = dict(name=note, talker=src, listener=dst, port=port, plen=plen, interval=interval)
+        extra[src].append(("source", d)); extra[dst].append(("sink", d))
 VEC = ["# record only the vectors the gPTP features use (recording everything is ~1 GB per 10 s run)",
        "**.clock.timeChanged:vector.vector-recording = true",
        "**.clock.underlyingClock.timeChanged:vector.vector-recording = true",
@@ -369,6 +392,9 @@ VEC = ["# record only the vectors the gPTP features use (recording everything is
 fr.append("[Config FrerOff_Traffic]")
 fr.append('description = "03c traffic (5 control streams, one per zone) with FRER OFF"')
 fr += VEC
+if FRER_VARIABILITY:
+    fr.append("# benign variability A: random start phase of every app (see FRER_VARIABILITY)")
+    fr.append("**.app[*].source.initialProductionOffset = uniform(0us, 1ms)")
 for node in sorted(extra):
     base = len(node_apps.get(node, []))
     fr.append(f"*.{node}.numApps = {base + len(extra[node])}")
@@ -389,7 +415,7 @@ for s in frer:
                    f'source: "{s["talker"]}", destination: "{s["listener"]}", '
                    f'trees: [{tree(s, s["short"])}, {tree(s, s["long"])}]}}')
 if FRER_PIN_ALL_FLOWS:
-    for src, dst, port, *_ in FLOWS:
+    for src, dst, port, *_ in FLOWS + (BE_FLOWS if FRER_VARIABILITY else []):
         if port in frer_ports: continue
         p = sw_path(f"sw{zone_of[src]}", f"sw{zone_of[dst]}") if zone_of[src] != zone_of[dst] else [f"sw{zone_of[src]}"]
         entries.append(f'{{name: "pin{port}", packetFilter: expr(has(udp) && udp.destPort == {port}), '

@@ -235,10 +235,84 @@ The selected 03c attack is selective suppression (or, if local suppression is to
 
 The planned FRER window features are inter-member arrival skew, sequence deviation, per-member inter-arrival cadence, windowed mean / standard deviation / maximum, and discrete duplicate / out-of-order / timeout flags. They will use the same windows as gPTP, a fixed column layout across zones, an FRER-active indicator, and cross-zone sibling residuals. A real-time C++ collector is desired later and must match `extract_features.py` exactly; first establish the logged packet-tag data and offline feature semantics.
 
-The remaining 03c work is to capture per-member arrival time, ingress/path, and sequence number before merging; measure the benign skew envelope per zone; implement and label the selective suppression or delay attack; build a benign-plus-attack dataset across seeds; compare within-zone and residual models; and merge the resulting FRER data into the multiclass dataset. The target exit result is residual-feature macro-F1 > 0.90 on the redundancy-attack class, while the corresponding within-zone features remain at chance if the experiment supports that claim. 03b dataset-depth runs are independent and can continue in parallel.
+Per-member arrival time and path data are now logged before merging. Both the initial deterministic and revised variable-load benign-skew envelopes are recorded in §8.7. Remaining work is to implement and label the selective suppression or delay attack, build a benign-plus-attack dataset across seeds, compare within-zone and residual models, and merge the resulting FRER data into the multiclass dataset. The target exit result is residual-feature macro-F1 > 0.90 on the redundancy-attack class, while the corresponding within-zone features remain at chance if the experiment supports that claim. 03b dataset-depth runs are independent and can continue in parallel.
 
 ### 8.5 Current 03c status
 
-**Completed / reported:** five-zone stream plan; generated on/off/link-cut configurations; 10 s benign delivery and duplicate-elimination checks; both paths observed carrying frames; link-cut zero-loss demo; corrected FRER-on/off gPTP comparison.
+**Completed / reported:** five-zone stream plan; generated on/off/link-cut configurations; 10 s benign delivery and duplicate-elimination checks; per-copy logging and direct path counts; link-cut zero-loss demo; corrected FRER-on/off gPTP comparison.
 
-**Still outstanding:** packet-level pre-merge logging suitable for skew/features; benign skew envelopes; selective suppression/delay attack and its early within-zone check; multi-seed dataset and model exit evaluation; full multiclass dataset merge; and a live C++ collector matching the offline extractor.
+**Completed / reported:** the initial deterministic and revised variable-load benign arrival-skew envelopes have both been measured. The revised 10 s run passes all four FRER checks and has nonzero per-zone skew spread.
+
+**Still outstanding:** selective suppression/delay attack and its early within-zone check; multi-seed attack dataset and model exit evaluation; full multiclass dataset merge; and a live C++ collector matching the offline extractor.
+
+### 8.6 Step 4 rerun — explicit per-path logging (10 s)
+
+The C++ FRER probe was built and loaded, and `Frer_Ring` was rerun with per-copy logging. All four checks passed. Unlike the earlier check 3 result, the path counts below are directly measured from the per-copy records rather than inferred from elimination totals.
+
+| Zone | Short-path copies received | Long-path copies received | Short path arrived first |
+|---|---:|---:|---:|
+| FL | 10,000 / 10,000 | 10,000 / 10,000 | 10,000 frames |
+| FR | 10,000 / 10,000 | 10,000 / 10,000 | 10,000 frames |
+| RL | 10,000 / 10,000 | 10,000 / 10,000 | 10,000 frames |
+| RR | 10,000 / 10,000 | 10,000 / 10,000 | 10,000 frames |
+| C | 10,000 / 10,000 | 10,000 / 10,000 | 1 frame; long path first for 9,999 |
+
+For every replicated stream, the talker sent 10,001 frames, the listener received 10,000, and the merge switch discarded exactly 10,000 duplicates. The one-frame sent/received difference is the final frame still in flight at the simulation boundary. Each member path carried every delivered frame. Zone C differs in arrival order: `swFL → swC` also carries camera and lidar traffic, and the reported explanation is that the brake stream queues behind that load long enough for the extra-hop `swFL → swFR → swC` copy to arrive first in 9,999 cases. This is an arrival-order effect; it did not cause loss.
+
+Ordinary flows also passed their checks: `centralCompute.app[1]` (port 1001) received 40,000 of 40,001 sent; app[2] (port 1002) received 10,000 of 10,001; app[3] (port 1003) received 20,000 of 20,001; and app[4] (port 1004) received 5,000 of 5,001. Each one-frame difference is reported as the final in-flight frame.
+
+The FRER-on clock check compared 37 non-grandmaster clocks against the FRER-off run after a 0.5 s warm-up. The largest increase in max absolute offset was 0.0 ns (reported at zcRR, with a 50 ns tolerance); the worst max offset was 458 ns in both runs. Thus this rerun again found no measurable gPTP effect from FRER.
+
+### 8.7 Step 5 — benign arrival-skew envelope and variability (updated result)
+
+Arrival skew is computed for each sequence number at the destination zone switch as `arrival_time(long path) − arrival_time(short path)`. Negative values mean the long-path copy arrived first. `frer_envelope.py` skips the first 0.5 s warm-up, then summarizes the per-zone skew (mean, standard deviation, min/max, and 1st/50th/99th percentiles) and the standard deviation of each member path's inter-arrival cadence.
+
+#### Initial deterministic run
+
+The first `Frer_Ring` measurement had no stochastic traffic variation: every application started at t = 0 and the FRER flows were periodic. Skew was a single constant per zone with zero standard deviation. FL, FR, RL and RR were about +1.319 µs (the one-hop difference: about 1.232 µs serialization for a roughly 154-byte frame at 1 Gbit/s plus cable and switch delay). Zone C was −5.792 µs: the nominally short `swFL → swC` route carried camera and lidar traffic, so the brake stream queued behind them by the same amount on each cycle. Cadence standard deviation was near zero (at most about 0.06 µs from clock-tick rounding), with one copy per path every 1 ms.
+
+This deterministic setup could not fairly test whether residuals add value: missing or delayed copies break an otherwise perfect within-zone pattern. A subtle delay had no benign skew range in which to hide, and changing only gPTP oscillator seeds did not vary FRER traffic. Under that setup, within-zone detection was expected to win trivially; this was a confound in the experiment design, not evidence against the residual principle.
+
+#### Revised benign variability design
+
+The generator and FRER config combine three variability sources:
+
+- **Random start phase:** each application starts at a random phase in [0, 1 ms). This changes alignment between periodic flows from run to run, particularly for zone C.
+- **Random cross-traffic on the paths:** one best-effort downlink from `centralCompute` to each corner controller, plus two camera-mirror uplinks to `infotainmentHU` along zone C's two paths. Frame sizes are random from 200 to 1,400 bytes and inter-arrival gaps are exponential. This makes frames queue behind variable amounts of traffic within a run.
+- **Load varied by repetition/seed:** mean interval is `300 us / (1 + repetition)`, corresponding to approximately 21, 43 or 64 Mbit/s per flow at repetitions 0, 1 or 2 (reported). This changes the shared driving/load condition between runs.
+
+These best-effort flows exist to create realistic benign path-load variability; their bandwidth and frame sizes are not proposed as IDS features. The earlier claim that all seeds would produce identical FRER data applies only to the deterministic setup and is superseded by this randomized configuration.
+
+#### Revised 10-second results
+
+The revised `Frer_Ring` run passes all four FRER checks. Every replicated stream sent and delivered 10,000 frames, eliminated exactly 10,000 duplicates, and carried 10,000 copies over each member path. Random start phase meant no final frame was in flight at the simulation boundary. The first-arrival counts show the long path sometimes wins when the nominal short path is queued:
+
+| Zone | Short path first | Long path first | Long path first share |
+|---|---:|---:|---:|
+| C | 9,798 | 202 | 2.02% |
+| FL | 9,264 | 736 | 7.36% |
+| FR | 9,207 | 793 | 7.93% |
+| RL | 9,154 | 846 | 8.46% |
+| RR | 9,135 | 865 | 8.65% |
+
+All ordinary flows passed with sent equal to received: centralCompute ports 1001–1004 received 39,999, 10,000, 19,999 and 5,000 frames respectively; infotainmentHU ports 3005/3006 received 33,296/33,342; and the corner controllers' best-effort ports 3001–3004 received 33,505, 33,119, 33,411 and 33,169.
+
+The FRER-on/off gPTP check again found no measurable FRER effect. After a 0.5 s warm-up, all 37 non-grandmaster clocks passed with a largest increase of max absolute node-to-grandmaster offset of 0.0 ns (50 ns tolerance). The worst offset was 630.6 ns in both this FRER-on run and its FRER-off reference. This run's absolute maximum (630.6 ns) differs from the 458.0 ns reported in the earlier run; both comparisons found no on/off increase. Report the value together with its run, rather than treating the two stochastic-run maxima as contradictory.
+
+#### Measured skew envelope after variability was enabled
+
+All values below are microseconds and come from the revised 10-second benign run after the 0.5 s warm-up:
+
+| Zone | Frames | Mean | Std | Min | p1 | Median | p99 | Max | Width | Short cadence std | Long cadence std |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| C | 9,500 | 1.322 | 1.092 | −9.163 | −3.083 | 1.319 | 5.664 | 12.635 | 21.798 | 1.085 | 1.099 |
+| FL | 9,500 | 1.315 | 2.487 | −9.080 | −7.961 | 1.319 | 10.472 | 11.712 | 20.792 | 4.172 | 4.115 |
+| FR | 9,500 | 1.324 | 2.617 | −9.072 | −8.041 | 1.319 | 10.655 | 11.719 | 20.792 | 4.617 | 4.613 |
+| RL | 9,500 | 1.324 | 4.276 | −19.481 | −15.529 | 1.319 | 17.287 | 22.104 | 41.584 | 5.757 | 5.673 |
+| RR | 9,500 | 1.287 | 4.061 | −19.464 | −14.156 | 1.319 | 17.200 | 22.120 | 41.584 | 5.358 | 5.299 |
+
+The median remains about +1.319 µs, the nominal one-hop difference. In most frames there is no queueing interference; when a best-effort frame occupies the short path, that copy can be delayed enough for the long path to arrive first. The long path won about 2–9% of the time, instead of never or always. RL and RR show roughly twice the skew range of FL and FR because their two routes cross two loaded links. Zone C is now the tightest; random phases remove the previous fixed −5.8 µs queueing pattern. Per-path cadence standard deviations are about 1.1–5.8 µs, while copies still arrive at roughly 1 ms intervals.
+
+The measured p1–p99 intervals are about −8 to +10.7 µs for FL/FR, about −15.5 to +17.3 µs for RL/RR, and −3.1 to +5.7 µs for C. Candidate delay values of 2, 5 and 8 µs were proposed for Step 8, but must be checked against the target zone's measured distribution and the chosen member path; the same delay should not be assumed equally subtle in every zone.
+
+**Interpretation:** the revised benign setup has real within-run variability, and its load level and phase also vary between repetitions. The cross-zone experiment is now meaningful: local features will see natural jitter, while sibling residuals may cancel shared run-level load effects. This does not establish that residual features outperform local features. Step 7's early within-zone attack check and Step 8's model comparison are still required. The result named `skew_envelope.csv` was reported by the owner; its numerical contents are preserved in this section of the findings.
