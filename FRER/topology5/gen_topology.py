@@ -84,7 +84,12 @@ FRER_PIN_ALL_FLOWS = True
 #      (mirror cameras -> infotainmentHU); 200-1400 B, exponential inter-arrival
 #   C. its mean interval shrinks with the repetition (seed) number: rep 0/1/2 = 300/150/100 us
 #      (~21/43/64 Mbit/s per flow), a run-level load factor shared by all zones
+#   D. random frame loss: a bit error rate on every link, also stepped with the seed:
+#      rep 0/1/2 = BER 1e-10 / 1e-8 / 1e-7 (automotive-Ethernet spec target / poor cable /
+#      stress). A frame hit by a bit error fails its FCS and is dropped by the receiving port,
+#      so benign windows now contain occasional frames that arrive over one path only.
 FRER_VARIABILITY = True
+FRER_BER = [1e-10, 1e-8, 1e-7]   # per repetition (seed); repetitions beyond the list reuse the last
 BE_LOAD = "exponential(300us / (1 + ${repetition}))"
 BE_SIZE = "1B * intuniform(200, 1400)"
 BE_FLOWS = [("centralCompute", f"zc{z}", 3000 + i, BE_SIZE, BE_LOAD, f"{z} downlink best-effort")
@@ -98,6 +103,14 @@ FRER_CUT_LINK = ("swFL", "swFR")
 FRER_CUT_WINDOW = ("1s", "1.5s")
 # Suppression attack [03c step 6]: clean, attacked, clean again within one run.
 ATTACK_WINDOW = ("4s", "6s")
+# Delay attack [03c step 8]: hold back every copy of one member by a few us, chosen from the
+# measured benign skew envelope (std 1-7 us; p1..p99 about +-8 us in FL/FR, +-16 us in RL/RR,
+# +-6 us in C). BUT features are per 100 ms window (~100 frames averaged) and the short copy
+# normally leads by only 1.319 us: a delay > 1.3 us reverses arrival order and is obvious
+# within one zone (2 us: long_first_frac AUC 0.98, MLP recall 0.93). Subtle = below the 1.3 us
+# lead and near the spread of the window-mean skew (~0.1-0.7 us): 0.25 / 0.5 / 1 us;
+# 2 us is kept as the "visible" reference.
+DELAY_VALUES_US = [0.25, 0.5, 1, 2]
 
 SW_POS = {"swFL": (300, 300), "swFR": (800, 300), "swRL": (300, 900),
           "swRR": (800, 900), "swC": (550, 600)}
@@ -394,9 +407,17 @@ VEC = ["# record only the vectors the gPTP features use (recording everything is
 fr.append("[Config FrerOff_Traffic]")
 fr.append('description = "03c traffic (5 control streams, one per zone) with FRER OFF"')
 fr += VEC
+fr.append("# INET Gptp crashes when a gPTP message is lost (BER); RobustGptp ignores incomplete exchanges")
+fr.append('**.gptp.typename = "RobustGptp"   # RobustGptp.ned/.cc, needs ./ring built')
 if FRER_VARIABILITY:
     fr.append("# benign variability A: random start phase of every app (see FRER_VARIABILITY)")
     fr.append("**.app[*].source.initialProductionOffset = uniform(0us, 1ms)")
+    b = FRER_BER
+    expr = str(b[-1])
+    for i in range(len(b) - 2, -1, -1):
+        expr = f"(${{repetition}} == {i} ? {b[i]} : {expr})"
+    fr.append("# benign variability D: bit error rate on every link, stepped with the seed (see FRER_BER)")
+    fr.append(f"**.channel.ber = {expr}")
 for node in sorted(extra):
     base = len(node_apps.get(node, []))
     fr.append(f"*.{node}.numApps = {base + len(extra[node])}")
@@ -467,10 +488,37 @@ description = "03c attack demo: drop every copy of zone RR's long-path member, {
 
 [Config Frer_Suppress]
 extends = Frer_Ring
-description = "03c attack: drop one member (one ring direction) in one zone, {ATTACK_WINDOW[0]}..{ATTACK_WINDOW[1]}; all 10 members x probabilities"
+description = "03c attack: drop one member (one ring direction) in one zone, {ATTACK_WINDOW[0]}..{ATTACK_WINDOW[1]}; all 10 members x 3 strengths x 3 seeds"
 **.streamRelay.merger.attackEnabled = true
 **.streamRelay.merger.attackMember = ${{member={q(members)}}}
-**.streamRelay.merger.attackProbability = ${{p=1.0, 0.2}}
+**.streamRelay.merger.attackProbability = ${{p=1.0, 0.2, 0.01}}
+repeat = 3   # seeds 0/1/2 = load and BER levels (see FRER_VARIABILITY)
+**.streamRelay.merger.attackStart = {ATTACK_WINDOW[0]}
+**.streamRelay.merger.attackStop = {ATTACK_WINDOW[1]}
+
+# ---------------------------------------------------------------- 03c step 8: delay attack
+# Nothing is lost: every copy of the zone's SHORT-path member is held back by $delay, then
+# eliminated as usual. Only arrival skew, cadence and which copy arrives first change.
+# Delays below 1.3 us keep the arrival order (subtle); 2 us reverses it (visible reference).
+# Labels come from the 'delayed' rows of the .frer.csv log (ground truth).
+[Config Frer_Delay_Demo]
+extends = Frer_Ring
+description = "03c attack demo: delay zone RR's short-path copies by 5us, {ATTACK_WINDOW[0]}..{ATTACK_WINDOW[1]}"
+**.streamRelay.merger.attackEnabled = true
+**.streamRelay.merger.attackMode = "delay"
+**.streamRelay.merger.attackMember = "frerRR_swFR"
+**.streamRelay.merger.attackDelay = 5us
+**.streamRelay.merger.attackStart = {ATTACK_WINDOW[0]}
+**.streamRelay.merger.attackStop = {ATTACK_WINDOW[1]}
+
+[Config Frer_Delay]
+extends = Frer_Ring
+description = "03c attack: delay one zone's short-path member by {'/'.join(map(str, DELAY_VALUES_US))} us, {ATTACK_WINDOW[0]}..{ATTACK_WINDOW[1]}; 5 zones x {len(DELAY_VALUES_US)} delays x 3 seeds"
+**.streamRelay.merger.attackEnabled = true
+**.streamRelay.merger.attackMode = "delay"
+**.streamRelay.merger.attackMember = ${{member={q([m for m, (z, r) in members.items() if r == "short"])}}}
+**.streamRelay.merger.attackDelay = ${{delay={", ".join(map(str, DELAY_VALUES_US))}}}us
+repeat = 3   # seeds 0/1/2 = load and BER levels (see FRER_VARIABILITY)
 **.streamRelay.merger.attackStart = {ATTACK_WINDOW[0]}
 **.streamRelay.merger.attackStop = {ATTACK_WINDOW[1]}""")
 open("frer.ini", "w").write("\n".join(fr) + "\n")

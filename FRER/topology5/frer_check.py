@@ -13,6 +13,13 @@ Works on the standard OMNeT++ result files, no extra C++ needed:
                           direction). If <run>.frer.csv exists (FrerProbeMerger, step 4) this
                           is counted per path (short / long member) from the log; otherwise
                           it is inferred from dropped duplicates == delivered frames.
+  With a bit error rate (BER, step 5 D) frames are lost on the links. FRER protects only the
+  REDUNDANT section (split switch -> merge switch); the first hop (talker -> split switch)
+  and the last hop (merge switch -> listener) are single links. So losses are split into:
+     lost on a path        one copy lost inside the redundant section (FRER masks it)
+     lost on first hop     frame never reached the merge switch (or both copies lost)
+     lost on last hop      accepted at the merge switch but not delivered
+  and each is compared with what the BER predicts (expected + 4 sigma + 2) instead of 0.
   4. gPTP unchanged     : clock offset to the grandmaster (masterClock) with FRER on == FRER off
   +  ordinary flows     : the non-replicated flows are still delivered in full
 
@@ -89,18 +96,49 @@ def clock_offsets(stem):
     return {n: max((abs(x - gm_at(t)) for t, x in v if t >= WARMUP), default=0.0) for n, v in data.items()}
 
 
+def ber_of(cfg, rep):
+    """Evaluate the BER of this run from the stored config line (a ?: chain on the repetition)."""
+    expr = cfg.get("**.channel.ber")
+    if expr is None:
+        return 0.0
+    expr = expr.strip('"').replace("${repetition}", str(rep))
+    num = r"[-+]?[0-9.]+(?:[eE][-+]?[0-9]+)?"
+    pat = re.compile(rf"\(\s*({num})\s*==\s*({num})\s*\?\s*({num})\s*:\s*({num})\s*\)")
+    while True:   # innermost (a == b ? x : y) -> x or y, until a plain number is left
+        new = pat.sub(lambda m: m.group(3) if float(m.group(1)) == float(m.group(2)) else m.group(4), expr)
+        if new == expr:
+            break
+        expr = new
+    try:
+        return float(expr.strip().strip("()"))
+    except ValueError:
+        return 0.0
+
+
+def loss_bound(n, ber, bits, links):
+    """Allowed number of losses among n frames: expected + 4 sigma + 2 (Poisson)."""
+    p = 1 - (1 - ber) ** (bits * links)
+    e = n * p
+    return e + 4 * e ** 0.5 + 2, e
+
+
 def read_log(stem):
     """FrerProbeMerger CSV -> {member: {"accepted": n, "discarded": n}} (None if no log)."""
     p = Path(f"{stem}.frer.csv")
     if not p.exists():
         return None
-    out = {}
+    out, seen = {}, set()
     with open(p) as f:
         next(f)
         for line in f:
-            _, _, _, member, _, _, event = line.rstrip("\n").split(",")
-            d = out.setdefault(member, {"accepted": 0, "discarded": 0, "suppressed": 0})
+            _, node, stream, member, _, seq, event = line.rstrip("\n").split(",")
+            d = out.setdefault(member, {"accepted": 0, "discarded": 0, "suppressed": 0, "delayed": 0})
             d[event] = d.get(event, 0) + 1
+            if event == "accepted":
+                if (stream, seq) in seen:   # the same frame accepted twice = duplicate delivered
+                    k = "_accepted_twice_" + stream.replace("frer", "")
+                    out[k] = out.get(k, 0) + 1
+                seen.add((stream, seq))
     return out
 
 
@@ -109,6 +147,8 @@ def main():
     ap.add_argument("run", help='FRER-on run stem, e.g. "results/Frer_Ring-#0"')
     ap.add_argument("--ref", help="FRER-off run stem (enables check 4)")
     ap.add_argument("--gptp-tol-ns", type=float, default=50.0)
+    ap.add_argument("--max-loss", type=float, default=1e-3,
+                    help="allowed fraction of copies lost on the links per path / of ordinary frames (BER)")
     ap.add_argument("--linkcut", action="store_true",
                     help="link-cut demo: expect zero loss but FEWER duplicates in the zones that lost a path")
     a = ap.parse_args()
@@ -116,6 +156,16 @@ def main():
     meta = json.loads((HERE / "frer_streams.json").read_text())
     scal, cfg = read_sca(a.run)
     log = read_log(a.run)
+    rep = 0
+    for line in open(f"{a.run}.sca"):
+        if line.startswith("attr repetition "):
+            rep = int(line.split()[2]); break
+    # BER actually applied: the per-link values recorded in the .sca ("par ... channel ber X");
+    # fall back to evaluating the config line if the links were not recorded
+    link_ber = [float(l.split()[-1]) for l in open(f"{a.run}.sca")
+                if l.startswith("par ") and ".channel " in l and l.split()[2] == "ber"]
+    ber = max(link_ber) if link_ber else ber_of(cfg, rep)
+    FRAME_BITS = 8 * 160     # 100 B payload + UDP/IP/Q/R-tag/FCS/preamble, roughly
     ports, counts = app_ports(cfg), app_counts(scal)
     ok_all = True
 
@@ -129,13 +179,22 @@ def main():
         recv = sum(v.get("packetReceived", 0) for k, v in counts.items() if k[0] == listener and ports.get(k) == port)
         return sent, recv
 
-    print(f"== {a.run}   (sim-time-limit {cfg.get('sim-time-limit', '?')})")
+    print(f"== {a.run}   (sim-time-limit {cfg.get('sim-time-limit', '?')}, seed {rep}, BER {ber:g})")
     print("-- checks 1-3, per replicated stream (sent may be 1 higher: last frame still in flight)")
     for zone, m in meta.items():
         sent, recv = sent_recv(m["talker"], m["listener"], m["port"])
         dropped = int(scal.get((f'{m["merge"]}.bridging.streamRelay.merger', "droppedPackets:count"), -1))
-        report(sent > 0 and sent - 1 <= recv <= sent,
-               f"zone {zone:2s} [1] zero loss          sent={sent} received={recv}")
+        if ber == 0 or log is None:
+            report(sent > 0 and sent - 1 <= recv <= sent,
+                   f"zone {zone:2s} [1] zero loss          sent={sent} received={recv}")
+        else:
+            acc = sum(log.get(mm, {}).get("accepted", 0) for mm in m["members"])
+            first, ef = loss_bound(sent, ber, FRAME_BITS, 1)      # first hop (+ both paths, ~0)
+            last, el = loss_bound(acc, ber, FRAME_BITS, 1)        # last hop
+            report(sent - acc <= first and acc - recv <= last and recv <= acc,
+                   f"zone {zone:2s} [1] FRER delivery      sent={sent} reached merge={acc} received={recv}: "
+                   f"lost on first hop/both paths {sent - acc} (BER expects ~{ef:.1f}), "
+                   f"on last hop {acc - recv} (~{el:.1f}); no loss caused inside the redundant section")
         if a.linkcut:
             if log is not None:
                 for member, role in m["members"].items():
@@ -144,27 +203,37 @@ def main():
             print(f"        zone {zone:2s} duplicates dropped at {m['merge']}: {dropped} "
                   f"(= frames whose second copy survived; {recv - dropped} frames came over one path only)")
         else:
-            supp = sum(log.get(mm, {}).get("suppressed", 0) for mm in m["members"]) if log else 0
-            if supp:
-                # the merger's drop counter also counts the attack's suppressed copies,
-                # so count the eliminated duplicates from the log instead
-                dups = sum(log.get(mm, {}).get("discarded", 0) for mm in m["members"])
-                report(dups == recv - supp, f"zone {zone:2s} [2] elimination exact  duplicates eliminated={dups} == "
-                                            f"delivered {recv} - frames whose other copy was suppressed {supp}")
-            else:
-                report(dropped == recv, f"zone {zone:2s} [2] elimination exact  dropped at {m['merge']}={dropped} == delivered {recv}")
             if log is None:
+                report(dropped == recv, f"zone {zone:2s} [2] elimination exact  dropped at {m['merge']}={dropped} == delivered {recv}")
                 report(dropped == recv, f"zone {zone:2s} [3] both directions    every delivered frame also arrived over the other path (inferred, no .frer.csv)")
-            else:
-                for member, role in m["members"].items():
-                    c = log.get(member, {"accepted": 0, "discarded": 0, "suppressed": 0})
-                    n = c["accepted"] + c["discarded"]
-                    if c["suppressed"]:
-                        print(f"  ATTK  zone {zone:2s} [attack] {role:5s} path {member:13s} {c['suppressed']} copies suppressed "
-                              f"(carried {n}, + suppressed = {n + c['suppressed']} / {recv})")
-                        continue
-                    report(n == recv, f"zone {zone:2s} [3] {role:5s} path {member:13s} carried {n}/{recv} frames "
-                                      f"(first to arrive {c['accepted']}x)")
+                continue
+            # from the log: every frame that reached the merge switch was accepted once; it has a
+            # duplicate unless its other copy was suppressed (attack) or lost on a link (bit error)
+            acc = sum(log.get(mm, {}).get("accepted", 0) for mm in m["members"])
+            supp = sum(log.get(mm, {}).get("suppressed", 0) for mm in m["members"])
+            dups = sum(log.get(mm, {}).get("discarded", 0) for mm in m["members"])
+            carried = {mm: log.get(mm, {}).get("accepted", 0) + log.get(mm, {}).get("discarded", 0) for mm in m["members"]}
+            lost = {mm: acc - carried[mm] - log.get(mm, {}).get("suppressed", 0) for mm in m["members"]}
+            twice = log.get("_accepted_twice_" + zone, 0)
+            report(twice == 0 and recv <= acc and acc - dups == supp + sum(lost.values()),
+                   f"zone {zone:2s} [2] elimination exact  every frame accepted once ({acc}), duplicates eliminated={dups},"
+                   f" single-copy frames {acc - dups} = lost on a path {sum(lost.values())}"
+                   + (f" + suppressed {supp}" if supp else ""))
+            for member, role in m["members"].items():
+                c = log.get(member, {"accepted": 0, "discarded": 0, "suppressed": 0})
+                links = len(m[role]) - 1
+                bound, exp = loss_bound(acc, ber, FRAME_BITS, links)
+                if c.get("delayed"):
+                    print(f"  ATTK  zone {zone:2s} [attack] {role:5s} path {member:13s} {c['delayed']} copies delayed "
+                          f"(all still carried; first to arrive {c['accepted']}x)")
+                if c.get("suppressed"):
+                    print(f"  ATTK  zone {zone:2s} [attack] {role:5s} path {member:13s} {c['suppressed']} copies suppressed "
+                          f"(carried {carried[member]}, lost on the path {lost[member]})")
+                    continue
+                report(lost[member] <= (bound if ber else 0),
+                       f"zone {zone:2s} [3] {role:5s} path {member:13s} carried {carried[member]}/{acc} frames, "
+                       f"lost on the path {lost[member]}" + (f" (BER expects ~{exp:.1f})" if ber else "")
+                       + f", first to arrive {c['accepted']}x")
 
     print("-- ordinary (non-replicated) flows")
     frer_ports = {m["port"] for m in meta.values()}
@@ -172,7 +241,12 @@ def main():
         p = ports.get((node, i))
         if v.get("packetReceived", 0) and not v.get("packetSent", 0) and p not in frer_ports:
             sent = sum(w.get("packetSent", 0) for k, w in counts.items() if ports.get(k) == p)
-            report(sent - 1 <= v["packetReceived"] <= sent, f"{node}.app[{i}] port {p}: sent={sent} received={v['packetReceived']}")
+            loss = sent - v["packetReceived"]
+            # generous bound: frame up to 1450 B incl. headers, up to 4 links (talker..listener)
+            bound, exp = loss_bound(sent, ber, 8 * 1450, 4)
+            report(loss <= (bound if ber else max(1, a.max_loss * sent)),
+                   f"{node}.app[{i}] port {p}: sent={sent} received={v['packetReceived']} (lost {loss}, {100 * loss / max(sent, 1):.3f} %"
+                   + (f", BER bound {100 * bound / max(sent, 1):.2f} %)" if ber else ")"))
 
     if a.ref:
         print(f"-- check 4: gPTP offset to the grandmaster vs {a.ref} (after {WARMUP}s warm-up)")

@@ -231,11 +231,11 @@ For 03b feature extraction, clock-error features should use the grandmaster as r
 
 ### 8.4 FRER attack and features still to evaluate
 
-The selected 03c attack is selective suppression of one replicated member in one configurable target zone and stream; it is implemented in `FrerProbeMerger` and demonstrated in 10 s runs (§8.8). The standalone within-zone early check is now complete and shows that local features detect suppression almost perfectly (§8.9). Under the agreed plan, the subtle-delay variant is therefore required, with delay levels chosen relative to the measured benign envelope. The earlier `Frer_PathCut` result is a link-outage resilience demo, not this attack class. The remaining scientific comparison is to test whether cross-zone residuals add value on the subtle-delay attack and to report the results honestly.
+The selected 03c attacks are selective member suppression and subtle member delay, both implemented in `FrerProbeMerger` and evaluated with within-zone features (§8.8–§8.11). Strong suppression is locally obvious; weak suppression becomes noisy at high BER. The completed delay curve shows within-zone performance declining sharply below 2 µs and with increasing shared load. The earlier `Frer_PathCut` result is a link-outage resilience demo, not either attack. The remaining scientific test is whether cross-zone residuals improve delay detection under shared load, compared fairly with within-zone features.
 
 The planned FRER window features are inter-member arrival skew, sequence deviation, per-member inter-arrival cadence, windowed mean / standard deviation / maximum, and discrete duplicate / out-of-order / timeout flags. They will use the same windows as gPTP, a fixed column layout across zones, an FRER-active indicator, and cross-zone sibling residuals. A real-time C++ collector is desired later and must match `extract_features.py` exactly; first establish the logged packet-tag data and offline feature semantics.
 
-Per-member arrival time and path data are logged before merging; selective suppression, its configurable sweep, and the standalone within-zone early check are implemented/reported (§8.8–§8.9). The early check found within-zone suppression detection is already near-perfect, so the subtle-delay variant is now required. Remaining work is to implement/evaluate delay, integrate the final features with the gPTP layout, compare local and residual models, and merge the FRER data into the multiclass dataset. The original target (residual macro-F1 > 0.90 with within-zone features at chance) is superseded by the early-check result. The revised criterion is residual performance at least as good as within-zone performance, and a direct test of whether residuals add value on the subtle-delay attack. 03b dataset-depth runs are independent and can continue in parallel.
+Per-member arrival time and path data are logged before merging; suppression, BER-aware early checks, and the subtle-delay variant are implemented and reported (§8.8–§8.11). Remaining work is Step 9: align features with `extract_features.py`, compare within-zone-only, residual-only, and combined models, then produce the final multiclass FRER dataset and evaluate the revised criterion. The original target (residual macro-F1 > 0.90 with within-zone features at chance) is superseded by the early-check result. The revised criterion is residual performance at least as good as within-zone performance, and a direct test of whether residuals add value on the subtle-delay attack. 03b dataset-depth runs are independent and can continue in parallel.
 
 ### 8.5 Current 03c status
 
@@ -247,7 +247,9 @@ Per-member arrival time and path data are logged before merging; selective suppr
 
 **Completed / reported:** the standalone early check covers 23 runs with 100 ms windows and confirms near-perfect within-zone suppression detection (macro-F1 0.991, zero false alarms). This resolves the suppression risk check and makes the subtle-delay variant required.
 
-**Still outstanding:** implement and evaluate the subtle-delay variant; integrate features into `extract_features.py` with matching windows and columns; test whether residuals add value over within-zone features; merge FRER into the multiclass dataset; and build a live C++ feature collector matching the offline extractor.
+**Completed / reported:** Step 8 subtle-delay sweep completed; within-zone delay performance was measured over 124 reported runs with BER and per-seed load. Detectability declines from 2 µs to 0.25 µs and worsens with load at 1 and 0.5 µs.
+
+**Still outstanding:** Step 9 feature integration with `extract_features.py`; reconcile which suppression combinations are covered by the 63 reported BER-aware runs versus the 90-run planned matrix; evaluate within-zone-only, residual-only and combined features; merge FRER into the multiclass dataset; and build a live C++ collector matching the offline extractor.
 
 ### 8.6 Step 4 rerun — explicit per-path logging (10 s)
 
@@ -362,7 +364,7 @@ The attack is hidden from application delivery counts: both the RR demo and the 
 The posted demo output shows the zero-loss, elimination and direct per-path checks plus ordinary-flow delivery. It does not show a gPTP FRER-on/off comparison section for that attack run; the separate benign-run check remains the evidence that FRER does not measurably affect gPTP.
 
 
-### 8.9 Step 7 — standalone within-zone suppression early check
+### 8.9 Step 7 — standalone within-zone suppression early check (pre-BER)
 
 #### What the check measures
 
@@ -381,7 +383,7 @@ The simulations for this check used the existing `Frer_Ring` and `Frer_Suppress`
 
 #### Early-check results
 
-The reported analysis covers 23 runs with 100 ms windows. Per-feature AUC is either 1.0 or 0.0 for perfect separation; 0.0 means the feature moves in the opposite direction during attacks, not that it is uninformative.
+The initial no-BER analysis covers 23 runs with 100 ms windows. Per-feature AUC is either 1.0 or 0.0 for perfect separation; 0.0 means the feature moves in the opposite direction during attacks, not that it is uninformative. BER-aware results are recorded separately in §8.10.
 
 | Feature | Reported AUC/result | Interpretation |
 |---|---|---|
@@ -407,3 +409,105 @@ This replaces the earlier expectation that within-zone FRER features would remai
 Benign windows have exactly zero single-path frames because the simulation contains no random frame loss. Real networks may have rare losses, so one missing copy would not be conclusive by itself. However, 20% suppression is about 20 missing member copies in a 100 ms window, far above rare background loss, so the reported separation remains strong at the tested attack strength. Interpret perfect AUC in light of this clean simulator baseline.
 
 The raw `results_early/` logs and `early_check_rows.csv` were not present in the project-folder inventory when this entry was added; the metrics above are recorded from the run results supplied by the project owner. Re-run or retain those artifacts if independent auditability is needed.
+
+### 8.10 BER-aware early check, interpretation and dataset readiness
+
+#### Why BER was added
+
+The initial no-BER simulation had zero benign single-path frames, so any suppressed copy was a perfect local indicator. BER adds random bit corruption; the Ethernet FCS checker drops corrupted frames. This produces occasional benign single-path observations and tests weak suppression against link noise. BER is configured only in the FRER experiment configurations; the 03b baseline remains unchanged.
+
+The configured BER levels are mapped to the repetition/seed profile together with best-effort load:
+
+| Seed / repetition | BER | Scenario description | Best-effort load |
+|---:|---:|---|---:|
+| 0 | `1e-10` | automotive target reference | ~21 Mbit/s |
+| 1 | `1e-8` | noisy / poor-cable case | ~43 Mbit/s |
+| 2 | `1e-7` | stress case | ~64 Mbit/s |
+
+These are combined operating profiles, because BER and load change together by seed. Therefore, a difference across seeds cannot be attributed to BER alone unless BER and load are varied independently. The `1e-10` value is supported as a 1000BASE-T1 task-force objective in the cited IEEE objectives document; describe it as a target reference, not a measured field rate or a verified claim for every automotive Ethernet speed.
+
+#### Crash and checker fixes
+
+A high-BER suppression run exposed an INET gPTP crash: a FollowUp may arrive after its corresponding Sync was dropped by FCS checking, and the stock handler assumed the Sync existed. `RobustGptp.ned/.cc` subclasses INET's `Gptp`, ignores unmatched FollowUp/Pdelay response messages, and records ignored-exchange counters. The FRER configs now select it. One later seed-2 run reported zero ignored exchanges, so that run did not exercise the guard; retain or rerun a case with a dropped gPTP predecessor to verify the recovery path stays crash-free.
+
+`frer_check.py` was changed to read BER actually applied to each channel from the result data rather than parse a quoted config string. It now distinguishes loss before the split, loss on a redundant member path (which FRER may mask), and loss after merge. It counts path copies against frames arriving at the merge, checks that a frame is not accepted twice, and uses BER-based expected-loss bounds instead of demanding exact zero loss. This reflects FRER's protection boundary: it protects the split-to-merge redundant section, not the sender-to-split or merge-to-listener single links.
+
+#### Reported BER run and early-check results
+
+For the reported 10 s seed-2 run at BER `1e-7`:
+
+- Zones C, FL and FR lost 2–5 delivered frames on unprotected first/last segments; RL and RR lost none.
+- Between 1 and 6 copies per path were lost inside redundant sections and masked by the other member copy.
+- Ordinary-flow loss ranged from 0.04% to 0.37%, within the reported BER bounds of 0.55%–0.89%.
+- No gPTP exchanges were ignored in that run.
+- Skew standard deviation remained about 1.8–6.9 µs; cadence standard deviation rose to 22–34 µs because a lost copy creates a roughly 2 ms gap on that member path.
+
+The BER-aware early analysis is reported as 63 runs with 100 ms windows. This is separate from the initial 23-run no-BER check in §8.9. The configured full matrix is 10 member paths × 3 suppression probabilities (`1.0`, `0.2`, `0.01`) × 3 BER/load profiles = 90 attack runs. The 63-versus-90 suppression coverage gap has not been reconciled in the available project files; map which path/strength/seed combinations are represented before calling that matrix complete. The separately reported 124-run Step 7+8 analysis is consistent with 63 suppression runs, 60 delay-sweep runs and one demo, but confirm this decomposition from the run manifest. The raw `results_early/` logs and generated row CSV were not present in the project-folder inventory when this update was written, so the values below are owner-reported.
+
+For weak suppression `p=0.01`, a threshold of `single_frac > 0` had recall 1.000 at every BER profile. This follows from the labeling rule: a window is labeled attack only when at least one copy was actually suppressed in that window; configured attack windows with no realized suppression are labeled benign. The trade-off is false alarms from benign bit errors:
+
+| Seed / BER | False-alarm rate of `single_frac > 0` | Interpretation |
+|---|---:|---|
+| 0 / `1e-10` | 0.02% | about one false alarm per 5,000 benign windows |
+| 1 / `1e-8` | 0.5% | about one per 200 benign windows |
+| 2 / `1e-7` | 4.9% | about one in 20 benign windows |
+
+At seed 2, the reported counts were roughly 300 false alarms versus 90 real attack windows, because benign windows greatly outnumber attack windows. Thus weak suppression is observable, but a single-zone alarm has poor precision at high BER. For this specific weak-attack condition, the practical limit is false alarms rather than a lack of signal.
+
+The MLP recalled only about 0.4 of the p=0.01 attack windows at each BER profile; at seed 2 it kept the false-alarm rate around 0.66% by favoring the benign class. Stronger suppression (at least p=0.2) was reported as perfectly recalled at all three BER profiles, with overall MLP macro-F1 0.94. The discrepancy between the simple threshold and the MLP suggests model/decision-threshold underuse of the signal, compounded by attack-window imbalance. Class weighting, threshold selection on held-out runs, and count-based summaries (such as single-path frame count) are candidates for the final feature/model work; validate them rather than treating them as proven fixes. With fixed window duration and rate, a count may be a scaled version of a fraction, so standardization and threshold choice also need inspection.
+
+#### Updated interpretation and next work
+
+The 100 ms BER-aware early check does not include cross-zone residuals or the final `extract_features.py` layout. It shows that at spec-target BER weak suppression has very few false alarms, while at the high-BER stress setting random link loss creates frequent confounds. The three BER/load profiles are deliberately composite conditions, so the current evidence does not isolate BER's causal contribution.
+
+Independent bit errors do not create a shared common-mode signal for residuals to cancel. Cross-zone comparison may still help detect a persistent target-zone pattern over time, but the weak-suppression figures do not demonstrate that. The subtle-delay variant (checklist task 22) is now complete; its within-zone results show a shared per-seed load effect in skew/cadence, making it the planned test of whether sibling residuals add value. The revised criterion remains: residual performance should be at least as good as within-zone performance, and the experiment should test whether residuals add value on subtle delay.
+
+#### Dataset generation status and target
+
+The 23-run no-BER early-check dataset and 63-run BER-aware early-check analysis are diagnostic datasets using provisional 100 ms windows and standalone within-zone features. They are not the final trainable FRER dataset: there are no sibling residuals, and the features have not been aligned with `extract_features.py`.
+
+The within-zone Step 7/8 diagnostic data has been generated, but the final trainable FRER dataset is not ready. The next step is to use the project's `extract_features.py`, align its window duration and fixed columns with the gPTP pipeline, and calculate within-zone, cross-zone residual and combined feature sets from the existing benign/delay runs. Additional runs should follow only if the coverage audit or final extractor requires them; freeze the schema before treating rows as final training data. The 03b dataset-depth work remains independent and can continue alongside this.
+
+The original handoff target for the core of 03b and 03c was Friday, 4 December 2026. This is the project target, not evidence that the remaining delay dataset and comparison are complete.
+
+### 8.11 Step 8 — within-zone subtle-delay detection curve (complete)
+
+#### Attack implementation and run design
+
+`FrerProbeMerger.ned/.cc` now supports `attackMode = "delay"` in addition to suppression. In delay mode, the selected member copy is held for `attackDelay` microseconds, then passed through normal FRER merge/elimination. No copy is intentionally lost; the attack changes arrival skew, cadence timing and potentially which path arrives first. Each delayed copy is logged as `event=delayed`, which is ground truth for labeling only and must never be a feature.
+
+`Frer_Delay_Demo` targets zone RR's short member `frerRR_swFR` with a 5 µs delay from 4–6 s. `Frer_Delay` sweeps the short member in each of five zones across 0.25, 0.5, 1 and 2 µs at three BER/load seeds: 5 × 4 × 3 = 60 sweep runs. A first, larger-delay exploration used 2/5/10 µs; the 2 µs result was already conspicuous because the benign short copy normally leads by about 1.3 µs, so the final sweep concentrated below and around that crossover. The reported Step 7+8 analysis uses 100 ms windows and within-zone features only; it contains no cross-zone residual test and is not yet the final `extract_features.py` dataset.
+
+#### Demo and feature behavior
+
+The 5 µs RR demo delivered without loss and logged 2,000 delayed copies. Across the 7,000 total frames, the RR short path arrived first 4,762 times, compared with about 6,400 first arrivals in other zones, because the long-path copy wins more often during the attack interval.
+
+For the final delay curve, `skew_mean` is the only feature that retains useful sub-2 µs information. The AUC values below are direction-corrected (`1 −` the printed AUC) because delaying the short member lowers the long-minus-short skew. Loss-based features stay at chance because no copies are dropped. `long_first_frac` is informative mainly at 2 µs, where the arrival order flips; cadence and `skew_std` add little signal in these windows.
+
+| Delay | Direction-corrected `skew_mean` AUC | MLP recall, all seeds | Seed 0, low load | Seed 1, mid load | Seed 2, high load |
+|---:|---:|---:|---:|---:|---:|
+| 2 µs | 0.977 | 0.93 | 0.99 | 0.80 | 1.00 |
+| 1 µs | 0.929 | 0.45 | 0.67 | 0.42 | 0.27 |
+| 0.5 µs | 0.790 | 0.28 | 0.51 | 0.22 | 0.12 |
+| 0.25 µs | 0.675 | 0.04 | 0.08 | 0.01 | 0.04 |
+
+The table shows a smooth strength curve: 2 µs is readily detected, 1 µs is partly detected, 0.5 µs is mostly missed and 0.25 µs is nearly invisible to the within-zone MLP. For 1 µs, recall falls from 0.67 under low load to 0.27 under high load; for 0.5 µs it falls from 0.51 to 0.12. At 2 µs, the per-seed values are not monotonic (0.99/0.80/1.00), so describe the load trend as strongest for the subtler 1 and 0.5 µs cases rather than claiming every delay level falls monotonically.
+
+The reported false-alarm rate for the delay MLP is 0.13–0.24%. At 1 µs, `skew_mean` alone has AUC 0.929 while MLP recall is 0.45; this gap suggests the MLP is conservative on minority attack windows. Class weighting and validation-based threshold selection are planned for Step 9. The claim that class imbalance is the cause is an interpretation to test, not yet a demonstrated fix.
+
+#### Step 7 and 8 checklist conclusion
+
+The combined Step 7/8 report covers 124 runs with BER and per-seed load, using 100 ms windows and within-zone features only:
+
+- Suppression at p ≥ 0.2 was reported with recall 1.0 across BER levels.
+- Suppression at p = 0.01 remained observable as single-path frames, but benign bit-error losses created false alarms. Within-zone MLP recall was about 0.4, and a simple single-path threshold's false-alarm rate reached 4.9% at BER `1e-7`.
+- Delay detection ranged from 0.93 recall at 2 µs to 0.04 at 0.25 µs; recall for subtle delays also fell as the per-seed load rose.
+
+Thus strong FRER attacks can be detected within one zone. Sub-microsecond delay is largely invisible to the tested within-zone MLP. The shared per-seed load is a plausible source of degraded local detection and a reason residuals may help, but that is **not yet proven**: all reported Step 7/8 models are within-zone only. The conclusion for CARAZONE must wait for Step 9's direct comparison.
+
+#### Step 9 and dataset status
+
+The 124-run Step 7/8 analysis is diagnostic evidence, not the final integrated FRER dataset. Step 9 must align `extract_features.py` with the gPTP window/column schema and build three comparable feature sets: within-zone only, residuals only, and both. It should use the same run-level held-out evaluation, address rare attack windows (class weighting and threshold tuning on training/validation data), and report recall/false alarms by delay strength and BER/load seed. Then test whether residuals are at least as good as within-zone features and whether they add value specifically for subtle delay.
+
+The 124 total is consistent with 63 BER-aware suppression runs + 60 delay-sweep runs + one 5 µs demo. Confirm that accounting against the manifest; it does not by itself resolve the 63-run versus 90-run planned suppression matrix gap recorded in §8.10. The original handoff target for core 03b/03c work remains Friday, 4 December 2026; Step 9 is the remaining central evaluation, not yet complete.
+

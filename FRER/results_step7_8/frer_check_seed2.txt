@@ -1,0 +1,34 @@
+== results_ber/Frer_Ring-#2   (sim-time-limit 10s, seed 2, BER 1e-07)
+-- checks 1-3, per replicated stream (sent may be 1 higher: last frame still in flight)
+  PASS  zone C  [1] FRER delivery      sent=10000 reached merge=9996 received=9995: lost on first hop/both paths 4 (BER expects ~1.3), on last hop 1 (~1.3); no loss caused inside the redundant section
+  PASS  zone C  [2] elimination exact  every frame accepted once (9996), duplicates eliminated=9991, single-copy frames 5 = lost on a path 5
+  PASS  zone C  [3] short path frerC_swFL    carried 9995/9996 frames, lost on the path 1 (BER expects ~1.3), first to arrive 9473x
+  PASS  zone C  [3] long  path frerC_swFR    carried 9992/9996 frames, lost on the path 4 (BER expects ~2.6), first to arrive 523x
+  PASS  zone FL [1] FRER delivery      sent=10000 reached merge=9998 received=9998: lost on first hop/both paths 2 (BER expects ~1.3), on last hop 0 (~1.3); no loss caused inside the redundant section
+  PASS  zone FL [2] elimination exact  every frame accepted once (9998), duplicates eliminated=9992, single-copy frames 6 = lost on a path 6
+  PASS  zone FL [3] short path frerFL_swC    carried 9997/9998 frames, lost on the path 1 (BER expects ~1.3), first to arrive 8041x
+  PASS  zone FL [3] long  path frerFL_swFR   carried 9993/9998 frames, lost on the path 5 (BER expects ~2.6), first to arrive 1957x
+  PASS  zone FR [1] FRER delivery      sent=10000 reached merge=9998 received=9995: lost on first hop/both paths 2 (BER expects ~1.3), on last hop 3 (~1.3); no loss caused inside the redundant section
+  PASS  zone FR [2] elimination exact  every frame accepted once (9998), duplicates eliminated=9994, single-copy frames 4 = lost on a path 4
+  PASS  zone FR [3] short path frerFR_swC    carried 9996/9998 frames, lost on the path 2 (BER expects ~1.3), first to arrive 8093x
+  PASS  zone FR [3] long  path frerFR_swFL   carried 9996/9998 frames, lost on the path 2 (BER expects ~2.6), first to arrive 1905x
+  PASS  zone RL [1] FRER delivery      sent=10000 reached merge=10000 received=10000: lost on first hop/both paths 0 (BER expects ~1.3), on last hop 0 (~1.3); no loss caused inside the redundant section
+  PASS  zone RL [2] elimination exact  every frame accepted once (10000), duplicates eliminated=9989, single-copy frames 11 = lost on a path 11
+  PASS  zone RL [3] short path frerRL_swFL   carried 9994/10000 frames, lost on the path 6 (BER expects ~2.6), first to arrive 7701x
+  PASS  zone RL [3] long  path frerRL_swRR   carried 9995/10000 frames, lost on the path 5 (BER expects ~3.8), first to arrive 2299x
+  PASS  zone RR [1] FRER delivery      sent=10000 reached merge=10000 received=10000: lost on first hop/both paths 0 (BER expects ~1.3), on last hop 0 (~1.3); no loss caused inside the redundant section
+  PASS  zone RR [2] elimination exact  every frame accepted once (10000), duplicates eliminated=9996, single-copy frames 4 = lost on a path 4
+  PASS  zone RR [3] short path frerRR_swFR   carried 9998/10000 frames, lost on the path 2 (BER expects ~2.6), first to arrive 7794x
+  PASS  zone RR [3] long  path frerRR_swRL   carried 9998/10000 frames, lost on the path 2 (BER expects ~3.8), first to arrive 2206x
+-- ordinary (non-replicated) flows
+  PASS  centralCompute.app[1] port 1001: sent=39999 received=39872 (lost 127, 0.318 %, BER bound 0.60 %)
+  PASS  centralCompute.app[2] port 1002: sent=10000 received=9996 (lost 4, 0.040 %, BER bound 0.76 %)
+  PASS  centralCompute.app[3] port 1003: sent=19999 received=19925 (lost 74, 0.370 %, BER bound 0.67 %)
+  PASS  centralCompute.app[4] port 1004: sent=5000 received=4997 (lost 3, 0.060 %, BER bound 0.89 %)
+  PASS  infotainmentHU.app[0] port 3005: sent=99647 received=99448 (lost 199, 0.200 %, BER bound 0.55 %)
+  PASS  infotainmentHU.app[1] port 3006: sent=99651 received=99451 (lost 200, 0.201 %, BER bound 0.55 %)
+  PASS  zcFL.app[1] port 3001: sent=99988 received=99777 (lost 211, 0.211 %, BER bound 0.55 %)
+  PASS  zcFR.app[1] port 3002: sent=99880 received=99677 (lost 203, 0.203 %, BER bound 0.55 %)
+  PASS  zcRL.app[1] port 3003: sent=100014 received=99759 (lost 255, 0.255 %, BER bound 0.55 %)
+  PASS  zcRR.app[1] port 3004: sent=99572 received=99293 (lost 279, 0.280 %, BER bound 0.55 %)
+RESULT: ALL CHECKS PASS

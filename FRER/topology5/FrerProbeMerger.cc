@@ -5,6 +5,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <set>
 
 #include "inet/common/ModuleAccess.h"
 #include "inet/common/SequenceNumberTag_m.h"
@@ -32,8 +33,11 @@ class FrerProbeMerger : public StreamMerger
     std::string attackMember;
     simtime_t attackStart, attackStop;
     double attackProbability = 1;
+    bool attackDelayMode = false;     // step 8: "delay" instead of "drop"
+    simtime_t attackDelay;
+    std::set<Packet *> delayedPackets;
 
-    struct Counters { long received = 0, accepted = 0, discarded = 0, suppressed = 0; };
+    struct Counters { long received = 0, accepted = 0, discarded = 0, suppressed = 0, delayed = 0; };
     std::map<std::string, Counters> counters;   // per member
     long unloggedStreamed = 0;
 
@@ -49,6 +53,13 @@ class FrerProbeMerger : public StreamMerger
             attackStart = par("attackStart");
             attackStop = par("attackStop");
             attackProbability = par("attackProbability");
+            std::string mode = par("attackMode").stdstringValue();
+            if (mode != "drop" && mode != "delay")
+                throw cRuntimeError("attackMode must be \"drop\" or \"delay\", got \"%s\"", mode.c_str());
+            attackDelayMode = mode == "delay";
+            attackDelay = par("attackDelay");
+            if (attackEnabled && attackDelayMode && attackDelay <= 0)
+                throw cRuntimeError("attackMode=\"delay\" needs attackDelay > 0");
             if (attackEnabled && attackMember.empty())
                 throw cRuntimeError("attackEnabled=true needs attackMember, e.g. \"frerRR_swRL\"");
             std::string fileName = par("logFile").stdstringValue();
@@ -105,25 +116,11 @@ class FrerProbeMerger : public StreamMerger
         return attackProbability >= 1 || uniform(0, 1) < attackProbability;
     }
 
-  public:
-    // same as PacketFilterBase::pushPacket, plus one log row per member copy and the attack
-    virtual void pushPacket(Packet *packet, const cGate *gate) override
+    // the elimination step of PacketFilterBase::pushPacket, with logging
+    void mergeAndForward(Packet *packet)
     {
-        Enter_Method("pushPacket");
-        take(packet);
-        checkPacketStreaming(nullptr);
         std::string member, stream;
         bool tracked = isMember(packet, member, stream);
-        if (tracked) {
-            counters[member].received++;
-            if (attackHits(member)) {         // attack: this copy never reaches elimination
-                writeRow(packet, member, stream, "suppressed");
-                counters[member].suppressed++;
-                handlePacketProcessed(packet);
-                PacketFilterBase::dropPacket(packet, OTHER_PACKET_DROP);
-                return;
-            }
-        }
         emit(packetPushedInSignal, packet);
         if (matchesPacket(packet)) {          // first copy of this sequence number
             if (tracked) { writeRow(packet, member, stream, "accepted"); counters[member].accepted++; }
@@ -139,6 +136,35 @@ class FrerProbeMerger : public StreamMerger
         }
     }
 
+  public:
+    // same as PacketFilterBase::pushPacket, plus one log row per member copy and the attack
+    virtual void pushPacket(Packet *packet, const cGate *gate) override
+    {
+        Enter_Method("pushPacket");
+        take(packet);
+        checkPacketStreaming(nullptr);
+        std::string member, stream;
+        if (isMember(packet, member, stream)) {
+            counters[member].received++;
+            if (attackHits(member)) {
+                if (attackDelayMode) {        // step 8: hold the copy back, then merge it as usual
+                    writeRow(packet, member, stream, "delayed");
+                    counters[member].delayed++;
+                    delayedPackets.insert(packet);
+                    scheduleAfter(attackDelay, packet);
+                }
+                else {                        // step 6: this copy never reaches elimination
+                    writeRow(packet, member, stream, "suppressed");
+                    counters[member].suppressed++;
+                    handlePacketProcessed(packet);
+                    PacketFilterBase::dropPacket(packet, OTHER_PACKET_DROP);
+                }
+                return;
+            }
+        }
+        mergeAndForward(packet);
+    }
+
     // Packet streaming into the merger is not expected (DestreamingReceiver delivers whole
     // frames); if it ever happens the copy is still merged by the base class, just not logged.
     virtual void pushPacketStart(Packet *packet, const cGate *gate, bps datarate) override
@@ -148,6 +174,21 @@ class FrerProbeMerger : public StreamMerger
     }
 
   protected:
+    virtual void handleMessage(cMessage *message) override
+    {
+        auto packet = dynamic_cast<Packet *>(message);
+        if (packet != nullptr && message->isSelfMessage() && delayedPackets.erase(packet))
+            mergeAndForward(packet);          // a delayed copy re-enters elimination now
+        else
+            StreamMerger::handleMessage(message);
+    }
+
+    virtual ~FrerProbeMerger()
+    {
+        for (auto packet : delayedPackets)
+            cancelAndDelete(packet);
+    }
+
     virtual void finish() override
     {
         StreamMerger::finish();
@@ -156,6 +197,7 @@ class FrerProbeMerger : public StreamMerger
             recordScalar((member + ":accepted").c_str(), c.accepted);
             recordScalar((member + ":discarded").c_str(), c.discarded);
             recordScalar((member + ":suppressed").c_str(), c.suppressed);
+            recordScalar((member + ":delayed").c_str(), c.delayed);
         }
         if (unloggedStreamed > 0)
             EV_WARN << "FrerProbeMerger: " << unloggedStreamed << " streamed packets were not logged\n";

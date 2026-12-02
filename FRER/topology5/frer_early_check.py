@@ -14,12 +14,15 @@ within-zone features computed only from what the zone's own merge switch observe
   skew_mean/std       t_long - t_short of frames seen over both paths (us)
   cad_short/long_max  largest gap between consecutive copies on each path (us)
 
-Label: a window of the target zone is "attack" if it contains suppressed copies.
+Label: a window of the target zone is "attack" if it contains copies suppressed (step 6) or
+delayed (step 8) by the attack. Strength labels: "p=0.2" (suppression), "d=5us" (delay).
 
 Then it reports, per feature, how well it separates attack from benign windows (ROC-AUC),
 and a small MLP trained on the within-zone features only, cross-validated by RUN (no window
-of a test run is ever seen in training). Results are split by attack strength (p=1.0 / p=0.2)
-and by which path (short / long) was suppressed.
+of a test run is ever seen in training). Results are split by attack strength (every p in the
+data, e.g. 1.0 / 0.2 / 0.01), by which path (short / long) was suppressed, and by seed (in the
+FRER configs seed 0/1/2 = BER 1e-10/1e-8/1e-7 and low/mid/high load). A simple threshold rule
+(alarm on any single-path frame) is reported as a baseline next to the MLP.
 
 Usage:
   python3 frer_early_check.py results/            # all *.frer.csv in the folder
@@ -41,7 +44,11 @@ FEATS = ["n_short", "n_long", "dup_ratio", "single_frac", "long_first_frac",
 def run_meta(name):
     m = re.search(r"member=([A-Za-z#_]+)", name)
     p = re.search(r"p=([\d.]+)", name)
-    return (m.group(1).replace("#", "") if m else None, float(p.group(1)) if p else None)
+    d = re.search(r"delay=([\d.]+)", name)
+    r = re.search(r"#(\d+)$", name)
+    # attack strength as one label: "p=0.2" for suppression, "d=5us" for the delay attack
+    strength = f"d={float(d.group(1)):g}us" if d else (f"p={float(p.group(1)):g}" if p else None)
+    return (m.group(1).replace("#", "") if m else None, strength, int(r.group(1)) if r else 0)
 
 
 def zone_windows(df, zone, members, edges, window):
@@ -62,7 +69,8 @@ def zone_windows(df, zone, members, edges, window):
     for r in ("short", "long"):
         t = np.sort(obs[obs.role == r].groupby("seq").time.min().values)
         gaps[r] = pd.Series(np.diff(t) * 1e6, index=t[1:]) if len(t) > 1 else pd.Series(dtype=float)
-    supp = df[df.event == "suppressed"].time.values
+    # ground truth: copies suppressed (step 6) or delayed (step 8) by the attack
+    supp = df[df.event.isin(["suppressed", "delayed"])].time.values
     rows = []
     for w0 in edges:
         w1 = w0 + window
@@ -93,14 +101,16 @@ def build(results, window):
     rows = []
     for p in sorted(Path(results).glob("*.frer.csv")):
         run = p.name[:-len(".frer.csv")]
-        member, prob = run_meta(run)
+        member, strength, rep = run_meta(run)
         log = pd.read_csv(p)
         t_end = log.time.max()
         edges = np.arange(WARMUP, t_end - window + 1e-9, window)
         for zone, m in meta.items():
             z = log[log.member.isin(m["members"])]
             for r in zone_windows(z, zone, m["members"], edges, window):
-                r.update(run=run, target_member=member, p=prob,
+                r.update(run=run, target_member=member, strength=strength, seed=rep,
+                         attack_type=("delay" if strength and strength.startswith("d=") else
+                                      "suppress" if strength else None),
                          target_zone=next((zz for zz, mm in meta.items() if member in mm["members"]), None),
                          target_role=meta[zone]["members"].get(member) if member else None)
                 rows.append(r)
@@ -131,14 +141,30 @@ def main():
 
     # attack windows vs all benign windows (benign runs + non-target zones + clean parts of attack runs)
     benign = df[df.attack == 0]
+    def order(x):   # suppression strongest first, then delays largest first
+        k, v = x.split("=")
+        return (0 if k == "p" else 1, -float(v.rstrip("us")))
+    strengths = sorted(att.strength.dropna().unique(), key=order)
+    cols = [("all", att)] + [(st, att[att.strength == st]) for st in strengths] + \
+           [("short", att[att.target_role == "short"]), ("long", att[att.target_role == "long"])]
     print("\n-- per-feature separability, ROC-AUC (0.5 = none, 1.0 or 0.0 = perfect)")
-    print(f"{'feature':16s} {'all':>6s} {'p=1.0':>6s} {'p=0.2':>6s} {'short':>6s} {'long':>6s}")
+    print(f"{'feature':16s} " + " ".join(f"{c:>7s}" for c, _ in cols))
     for f in FEATS:
         vals = []
-        for sel in (att, att[att.p == 1.0], att[att.p == 0.2], att[att.target_role == "short"], att[att.target_role == "long"]):
+        for _, sel in cols:
             y = np.r_[np.ones(len(sel)), np.zeros(len(benign))]
             vals.append(auc(y, np.r_[sel[f].values, benign[f].values]))
-        print(f"{f:16s} " + " ".join(f"{v:6.3f}" for v in vals))
+        print(f"{f:16s} " + " ".join(f"{v:7.3f}" for v in vals))
+
+    # simple rule a switch could run: flag the window if ANY frame arrived over one path only
+    print("\n-- threshold baseline: alarm if single_frac > 0 (at least one single-path frame)")
+    rule = (df.single_frac > 0).astype(int)
+    print(f"{'':22s} " + " ".join(f"{'seed ' + str(k):>9s}" for k in sorted(df.seed.unique())))
+    for st in strengths:
+        row = [rule[(df.attack == 1) & (df.strength == st) & (df.seed == k)].mean() for k in sorted(df.seed.unique())]
+        print(f"   recall {st:<15s} " + " ".join(f"{v:9.3f}" for v in row))
+    fa = [rule[(df.attack == 0) & (df.seed == k)].mean() for k in sorted(df.seed.unique())]
+    print(f"   false alarms (benign)  " + " ".join(f"{v:9.4f}" for v in fa))
 
     try:
         from sklearn.metrics import f1_score
@@ -158,11 +184,19 @@ def main():
     df["pred"] = pred
     print("\n-- within-zone MLP, cross-validated by run")
     print(f"macro-F1 = {f1_score(y, pred, average='macro'):.3f}   F1(attack) = {f1_score(y, pred):.3f}")
+    a2 = att.assign(pred=df.loc[att.index, "pred"])
     print("recall of attack windows:")
-    for (p, role), s in att.assign(pred=df.loc[att.index, "pred"]).groupby(["p", "target_role"]):
-        print(f"   p={p:<4}  {role:5s} path suppressed : {s.pred.mean():.3f}  (n={len(s)})")
-    fp = df[(df.attack == 0)].pred.mean()
-    print(f"false-alarm rate on benign windows: {fp:.4f}")
+    for (st, role), g in sorted(a2.groupby(["strength", "target_role"]), key=lambda kv: order(kv[0][0])):
+        verb = "delayed" if st.startswith("d=") else "suppressed"
+        print(f"   {st:<8s} {role:5s} path {verb:10s}: {g.pred.mean():.3f}  (n={len(g)})")
+    seeds = sorted(df.seed.unique())
+    print("recall by strength and seed (seed 0/1/2 = BER 1e-10/1e-8/1e-7, load low/mid/high):")
+    print(f"{'':16s} " + " ".join(f"{'seed ' + str(k):>9s}" for k in seeds))
+    for st in strengths:
+        row = [a2[(a2.strength == st) & (a2.seed == k)].pred.mean() for k in seeds]
+        print(f"   {st:<13s} " + " ".join(f"{v:9.3f}" for v in row))
+    fa = [df[(df.attack == 0) & (df.seed == k)].pred.mean() for k in seeds]
+    print(f"   false alarms  " + " ".join(f"{v:9.4f}" for v in fa))
 
 
 if __name__ == "__main__":
