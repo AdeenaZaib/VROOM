@@ -96,6 +96,8 @@ BE_FLOWS += [("cameraMirrorL", "infotainmentHU", 3005, BE_SIZE, BE_LOAD, "C upli
 # (not in the sync tree), so only the long members of zones FL, FR and C lose their path.
 FRER_CUT_LINK = ("swFL", "swFR")
 FRER_CUT_WINDOW = ("1s", "1.5s")
+# Suppression attack [03c step 6]: clean, attacked, clean again within one run.
+ATTACK_WINDOW = ("4s", "6s")
 
 SW_POS = {"swFL": (300, 300), "swFR": (800, 300), "swRL": (300, 900),
           "swRR": (800, 900), "swC": (550, 600)}
@@ -447,6 +449,30 @@ for t, v in ((FRER_CUT_WINDOW[0], "true"), (FRER_CUT_WINDOW[1], "false")):
     fr.append(f"      <set-channel-param src-module='{b}' src-gate='ethg$o[{port_of[(b, a)]}]' par='disabled' value='{v}'/>\\")
     fr.append("    </at>\\")
 fr.append('  </script>")')
+
+# ---- 03c step 6: suppression attack (one member = one ring direction, in one zone)
+members = {f'{s["name"]}_{p[-2]}': (s["zone"], role) for s in frer for p, role in ((s["short"], "short"), (s["long"], "long"))}
+q = lambda ms: ", ".join(f'"{m}"' for m in ms)
+fr.append(f"""
+# ---------------------------------------------------------------- 03c step 6: suppression attack
+# Clean 0..{ATTACK_WINDOW[0]}, attack {ATTACK_WINDOW[0]}..{ATTACK_WINDOW[1]}, clean again afterwards. Labels come from the
+# 'suppressed' rows of the .frer.csv log (ground truth). Member names: frer_streams.json.
+[Config Frer_Suppress_Demo]
+extends = Frer_Ring
+description = "03c attack demo: drop every copy of zone RR's long-path member, {ATTACK_WINDOW[0]}..{ATTACK_WINDOW[1]}"
+**.streamRelay.merger.attackEnabled = true
+**.streamRelay.merger.attackMember = "frerRR_swRL"
+**.streamRelay.merger.attackStart = {ATTACK_WINDOW[0]}
+**.streamRelay.merger.attackStop = {ATTACK_WINDOW[1]}
+
+[Config Frer_Suppress]
+extends = Frer_Ring
+description = "03c attack: drop one member (one ring direction) in one zone, {ATTACK_WINDOW[0]}..{ATTACK_WINDOW[1]}; all 10 members x probabilities"
+**.streamRelay.merger.attackEnabled = true
+**.streamRelay.merger.attackMember = ${{member={q(members)}}}
+**.streamRelay.merger.attackProbability = ${{p=1.0, 0.2}}
+**.streamRelay.merger.attackStart = {ATTACK_WINDOW[0]}
+**.streamRelay.merger.attackStop = {ATTACK_WINDOW[1]}""")
 open("frer.ini", "w").write("\n".join(fr) + "\n")
 
 # ---------------------------------------------------------------- emit frer_streams.json  [03c step 1]

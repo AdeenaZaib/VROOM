@@ -99,7 +99,7 @@ def read_log(stem):
         next(f)
         for line in f:
             _, _, _, member, _, _, event = line.rstrip("\n").split(",")
-            d = out.setdefault(member, {"accepted": 0, "discarded": 0})
+            d = out.setdefault(member, {"accepted": 0, "discarded": 0, "suppressed": 0})
             d[event] = d.get(event, 0) + 1
     return out
 
@@ -144,13 +144,25 @@ def main():
             print(f"        zone {zone:2s} duplicates dropped at {m['merge']}: {dropped} "
                   f"(= frames whose second copy survived; {recv - dropped} frames came over one path only)")
         else:
-            report(dropped == recv, f"zone {zone:2s} [2] elimination exact  dropped at {m['merge']}={dropped} == delivered {recv}")
+            supp = sum(log.get(mm, {}).get("suppressed", 0) for mm in m["members"]) if log else 0
+            if supp:
+                # the merger's drop counter also counts the attack's suppressed copies,
+                # so count the eliminated duplicates from the log instead
+                dups = sum(log.get(mm, {}).get("discarded", 0) for mm in m["members"])
+                report(dups == recv - supp, f"zone {zone:2s} [2] elimination exact  duplicates eliminated={dups} == "
+                                            f"delivered {recv} - frames whose other copy was suppressed {supp}")
+            else:
+                report(dropped == recv, f"zone {zone:2s} [2] elimination exact  dropped at {m['merge']}={dropped} == delivered {recv}")
             if log is None:
                 report(dropped == recv, f"zone {zone:2s} [3] both directions    every delivered frame also arrived over the other path (inferred, no .frer.csv)")
             else:
                 for member, role in m["members"].items():
-                    c = log.get(member, {"accepted": 0, "discarded": 0})
+                    c = log.get(member, {"accepted": 0, "discarded": 0, "suppressed": 0})
                     n = c["accepted"] + c["discarded"]
+                    if c["suppressed"]:
+                        print(f"  ATTK  zone {zone:2s} [attack] {role:5s} path {member:13s} {c['suppressed']} copies suppressed "
+                              f"(carried {n}, + suppressed = {n + c['suppressed']} / {recv})")
+                        continue
                     report(n == recv, f"zone {zone:2s} [3] {role:5s} path {member:13s} carried {n}/{recv} frames "
                                       f"(first to arrive {c['accepted']}x)")
 

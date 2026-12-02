@@ -10,7 +10,13 @@
 //   member  = <stream>_<upstream switch>  (which ring direction the copy came from)
 //   ingress = interface the copy arrived on
 //   event   = accepted (first copy, forwarded) | discarded (duplicate, eliminated)
+//           | suppressed (dropped by the attack -- GROUND TRUTH, never use as a feature)
 // The same per-copy record is the input of the real-time C++ collector later.
+//
+// Attack [03c step 6], off by default: in ONE zone, the copies of ONE member (one ring
+// direction) are dropped before elimination, with probability attackProbability, inside
+// [attackStart, attackStop). attackMember names are unique per zone, so the parameters can be
+// set on every merger: only the target zone's merge switch ever sees that member.
 //
 import inet.protocolelement.redundancy.StreamMerger;
 import inet.queueing.contract.IPacketFilter;
@@ -21,4 +27,9 @@ simple FrerProbeMerger extends StreamMerger like IPacketFilter
         @class(carazone::FrerProbeMerger);
         string interfaceTableModule;      // set by StreamRelayLayer
         string logFile = default("");     // "" = no CSV; one file is shared by all mergers of a run
+        bool attackEnabled = default(false);
+        string attackMember = default("");          // e.g. "frerRR_swRL" (see frer_streams.json)
+        double attackStart @unit(s) = default(0s);
+        double attackStop @unit(s) = default(-1s);  // < 0: until the end of the run
+        double attackProbability = default(1.0);    // fraction of that member's copies dropped
 }

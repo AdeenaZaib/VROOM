@@ -231,11 +231,11 @@ For 03b feature extraction, clock-error features should use the grandmaster as r
 
 ### 8.4 FRER attack and features still to evaluate
 
-The selected 03c attack is selective suppression (or, if local suppression is too easy to detect, a subtle delay within the benign skew envelope) of one replicated member in one configurable target zone and stream. The earlier `Frer_PathCut` result is a link-outage resilience demo, not this attack class. The required early experiment is to compare within-zone detection against cross-zone residual detection; suppression may create obvious local cadence gaps or skew jumps. If within-zone detection is above chance, report that result and revise the planned claim to compare residual performance honestly rather than forcing a chance-level local result.
+The selected 03c attack is selective suppression of one replicated member in one configurable target zone and stream; it is implemented in `FrerProbeMerger` and demonstrated in 10 s runs (§8.8). The standalone within-zone early check is now complete and shows that local features detect suppression almost perfectly (§8.9). Under the agreed plan, the subtle-delay variant is therefore required, with delay levels chosen relative to the measured benign envelope. The earlier `Frer_PathCut` result is a link-outage resilience demo, not this attack class. The remaining scientific comparison is to test whether cross-zone residuals add value on the subtle-delay attack and to report the results honestly.
 
 The planned FRER window features are inter-member arrival skew, sequence deviation, per-member inter-arrival cadence, windowed mean / standard deviation / maximum, and discrete duplicate / out-of-order / timeout flags. They will use the same windows as gPTP, a fixed column layout across zones, an FRER-active indicator, and cross-zone sibling residuals. A real-time C++ collector is desired later and must match `extract_features.py` exactly; first establish the logged packet-tag data and offline feature semantics.
 
-Per-member arrival time and path data are now logged before merging. Both the initial deterministic and revised variable-load benign-skew envelopes are recorded in §8.7. Remaining work is to implement and label the selective suppression or delay attack, build a benign-plus-attack dataset across seeds, compare within-zone and residual models, and merge the resulting FRER data into the multiclass dataset. The target exit result is residual-feature macro-F1 > 0.90 on the redundancy-attack class, while the corresponding within-zone features remain at chance if the experiment supports that claim. 03b dataset-depth runs are independent and can continue in parallel.
+Per-member arrival time and path data are logged before merging; selective suppression, its configurable sweep, and the standalone within-zone early check are implemented/reported (§8.8–§8.9). The early check found within-zone suppression detection is already near-perfect, so the subtle-delay variant is now required. Remaining work is to implement/evaluate delay, integrate the final features with the gPTP layout, compare local and residual models, and merge the FRER data into the multiclass dataset. The original target (residual macro-F1 > 0.90 with within-zone features at chance) is superseded by the early-check result. The revised criterion is residual performance at least as good as within-zone performance, and a direct test of whether residuals add value on the subtle-delay attack. 03b dataset-depth runs are independent and can continue in parallel.
 
 ### 8.5 Current 03c status
 
@@ -243,7 +243,11 @@ Per-member arrival time and path data are now logged before merging. Both the in
 
 **Completed / reported:** the initial deterministic and revised variable-load benign arrival-skew envelopes have both been measured. The revised 10 s run passes all four FRER checks and has nonzero per-zone skew spread.
 
-**Still outstanding:** selective suppression/delay attack and its early within-zone check; multi-seed attack dataset and model exit evaluation; full multiclass dataset merge; and a live C++ collector matching the offline extractor.
+**Completed / reported:** configurable selective suppression is implemented; the RR-long-path demo and an FL-short-path sweep case both ran for 10 s and passed the reported delivery/elimination/path checks. The attack is locally visible in the path and duplicate counts.
+
+**Completed / reported:** the standalone early check covers 23 runs with 100 ms windows and confirms near-perfect within-zone suppression detection (macro-F1 0.991, zero false alarms). This resolves the suppression risk check and makes the subtle-delay variant required.
+
+**Still outstanding:** implement and evaluate the subtle-delay variant; integrate features into `extract_features.py` with matching windows and columns; test whether residuals add value over within-zone features; merge FRER into the multiclass dataset; and build a live C++ feature collector matching the offline extractor.
 
 ### 8.6 Step 4 rerun — explicit per-path logging (10 s)
 
@@ -316,3 +320,90 @@ The median remains about +1.319 µs, the nominal one-hop difference. In most fra
 The measured p1–p99 intervals are about −8 to +10.7 µs for FL/FR, about −15.5 to +17.3 µs for RL/RR, and −3.1 to +5.7 µs for C. Candidate delay values of 2, 5 and 8 µs were proposed for Step 8, but must be checked against the target zone's measured distribution and the chosen member path; the same delay should not be assumed equally subtle in every zone.
 
 **Interpretation:** the revised benign setup has real within-run variability, and its load level and phase also vary between repetitions. The cross-zone experiment is now meaningful: local features will see natural jitter, while sibling residuals may cancel shared run-level load effects. This does not establish that residual features outperform local features. Step 7's early within-zone attack check and Step 8's model comparison are still required. The result named `skew_envelope.csv` was reported by the owner; its numerical contents are preserved in this section of the findings.
+
+### 8.8 Step 6 — selective member suppression attack
+
+#### Implementation and label handling
+
+`FrerProbeMerger.ned/.cc` now supports a configurable attack at one zone's merge switch. It drops copies from a selected member path before normal duplicate elimination. The controls are `attackEnabled`, `attackMember`, `attackStart`, `attackStop`, and `attackProbability` (1.0 suppresses every selected copy; 0.2 suppresses about one fifth). Suppressed events are written to the per-copy CSV as `event=suppressed`.
+
+The `suppressed` event is **ground truth only**: it indicates which copies the attack injected/dropped and must never be included as an input feature. A real detector cannot observe the hidden attack decision inside this probe. Use it only to assign attack labels and verify attack ground truth. Features should be derived from observable consequences at the zone (arrival/cadence/sequence/duplicate behavior) and sibling zones.
+
+`Frer_Suppress_Demo` targets `frerRR_swRL` (zone RR, long path) with probability 1.0 from 4 to 6 s. The generated `Frer_Suppress` config defines 10 member choices (short and long member for each of five zones) crossed with probabilities 1.0 and 0.2, producing 20 configurations with the same 4–6 s attack window. The full 20-run sweep is configured. The later early-check analysis is reported to cover 23 runs, consistent with the 20 attack combinations plus benign reference runs; the raw per-run files are not in this folder for audit. The RR and FL examples below are the directly described attack-window results.
+
+#### RR long-path demo (10 s)
+
+The RR long-path member `frerRR_swRL` was suppressed during 4–6 s. `zcRR` still received all 10,000 frames. The merge switch eliminated 8,000 duplicates rather than 10,000 because 2,000 copies on the other member were suppressed before elimination. The selected long member carried 8,000 copies outside the attack window and had 2,000 suppressed copies; together those account for its 10,000 expected frames. The RR short path carried all 10,000 frames, and it was the first copy for 9,338.
+
+| Window | RR short path | RR long path |
+|---|---|---|
+| 3–4 s, clean | 908 first; 92 duplicates | 92 first; 908 duplicates |
+| 4–6 s, attack | 2,000 first; 0 duplicates | 2,000 suppressed |
+| 6–7 s, clean | 915 first; 85 duplicates | 85 first; 915 duplicates |
+
+The other four zones were reported to have exactly the same first-arrival counts as the benign run with the same seed: C 9,798/202, FL 9,264/736, FR 9,207/793, and RL 9,154/846 (short/long first). This indicates the observed effect was confined to the target RR zone in that paired run, leaving its siblings as a clean reference. Delivery remained lossless throughout.
+
+#### FL short-path suppression case
+
+A representative sweep run targeted `frerFL_swC`, the FL short path, at probability 1.0. The long path took over during the attack window:
+
+| Window | FL short path | FL long path |
+|---|---|---|
+| 3–4 s, clean | 919 first; 81 duplicates | 81 first; 919 duplicates |
+| 4–6 s, attack | 2,000 suppressed | 2,000 first |
+| 6–7 s, clean | 922 first; 78 duplicates | 78 first; 922 duplicates |
+
+Again, the reported delivery remained lossless. This shows the surviving FRER member carried traffic while the attacked member was silent.
+
+#### Interpretation and evaluation consequence
+
+The attack is hidden from application delivery counts: both the RR demo and the reported FL case deliver all 10,000 frames. It is clearly visible in the target zone's local merger/path observations: during suppression the attacked member has no arrivals, the surviving path carries every frame and arrives first, and duplicate eliminations drop for exactly the attack window. This is the locally visible case anticipated in the original risk check. The formal early-check model now confirms strong within-zone suppression detection (§8.9). It does not yet show whether cross-zone residuals add value on the required subtle-delay variant; that experiment remains to be run.
+
+The posted demo output shows the zero-loss, elimination and direct per-path checks plus ordinary-flow delivery. It does not show a gPTP FRER-on/off comparison section for that attack run; the separate benign-run check remains the evidence that FRER does not measurably affect gPTP.
+
+
+### 8.9 Step 7 — standalone within-zone suppression early check
+
+#### What the check measures
+
+The new `frer_early_check.py` reads per-copy `.frer.csv` logs and builds one row per run, zone and 100 ms window. These are **within-zone-only** features: they use events observed at that zone's own merger, with no sibling residuals and no integration into `extract_features.py`. The nine features are:
+
+- `n_short`, `n_long`: copies observed on each member path.
+- `dup_ratio`: discarded duplicates divided by accepted frames.
+- `single_frac`: share of frames observed on only one path; a second copy arriving more than 1 ms later also counts as single.
+- `long_first_frac`: share whose first observed copy came via the long path.
+- `skew_mean`, `skew_std`: long-minus-short arrival skew in microseconds for frames with both copies.
+- `cad_short_max`, `cad_long_max`: longest observed gap between consecutive copies on each path.
+
+The `suppressed` events label an attack window for the target zone only. They are excluded from all nine features. This distinction is essential: the attack probe knows which copies it suppressed, but a real switch cannot observe that hidden decision. Use it only to assign attack labels and verify attack ground truth. The script also computes one-feature ROC-AUC values and trains a small standardized MLP, cross-validating by whole run so windows from a test run do not appear in training.
+
+The simulations for this check used the existing `Frer_Ring` and `Frer_Suppress` configs, but ran for 7 s with three seeds, vector recording disabled, and a separate `results_early/` output folder. These are standalone early-check feature rows, not the final 03c feature set. They do not contain cross-zone residuals and are not in `extract_features.py`. The final extractor needs to match the established gPTP window length and fixed column layout; the current early-check's 100 ms windows are provisional for this comparison.
+
+#### Early-check results
+
+The reported analysis covers 23 runs with 100 ms windows. Per-feature AUC is either 1.0 or 0.0 for perfect separation; 0.0 means the feature moves in the opposite direction during attacks, not that it is uninformative.
+
+| Feature | Reported AUC/result | Interpretation |
+|---|---|---|
+| `single_frac` | 1.000 throughout | Benign windows have no single-path frames; any suppressed copy creates at least one in a 100 ms window. |
+| `dup_ratio` | 0.000 throughout | Duplicate counts vanish as a mirror-image signal when suppression removes one member; lower values perfectly separate attack windows. |
+| `cad_short_max` / `cad_long_max` | 0.999 for the hit path; about 0.5 for the other | The suppressed path develops a long cadence gap; the untouched path barely changes. |
+| `n_short` / `n_long` | 0.000 for the hit path | The target member's copy count falls; lower counts indicate attack. |
+| `long_first_frac` | 0.98 / 0.16 by hit-path role | Suppressing the short path makes long copies arrive first; suppressing the long path makes short copies first more consistently. |
+| `skew_mean` / `skew_std` | around 0.5 at p=0.2 | Skew only exists when both copies arrive, so it carries little evidence for suppression. This motivates using skew for the delay variant. |
+
+The within-zone MLP achieved **macro-F1 0.991** with **zero false alarms**. Full suppression (p=1.0) had 100% recall for both short- and long-path attacks. At p=0.2, recall was 99% for long-path suppression and 87% for short-path suppression. The 87% MLP recall is model underperformance rather than missing feature information: `single_frac` alone had AUC 1.000. This is a feature-separability result; it does not imply the final detector or federated model is complete.
+
+#### Checklist decision and next experiment
+
+The early check answers the planned risk question: within-zone features already detect member suppression very well, including at 20% strength. The agreed decision for checklist task 23 is therefore to require the subtle-delay variant (task 22) and revise the exit criterion to:
+
+> Residual performance is at least as good as within-zone performance, and test whether residuals add value on the subtle-delay attack.
+
+This replaces the earlier expectation that within-zone FRER features would remain at chance for the suppression class. Suppression violates FRER's own normal invariant—one copy on each path for every frame—so strong local signals are expected. The scientific comparison now centers on delay patterns chosen to be subtle relative to the measured benign skew envelope.
+
+#### Limitation to preserve in the report
+
+Benign windows have exactly zero single-path frames because the simulation contains no random frame loss. Real networks may have rare losses, so one missing copy would not be conclusive by itself. However, 20% suppression is about 20 missing member copies in a 100 ms window, far above rare background loss, so the reported separation remains strong at the tested attack strength. Interpret perfect AUC in light of this clean simulator baseline.
+
+The raw `results_early/` logs and `early_check_rows.csv` were not present in the project-folder inventory when this entry was added; the metrics above are recorded from the run results supplied by the project owner. Re-run or retain those artifacts if independent auditability is needed.

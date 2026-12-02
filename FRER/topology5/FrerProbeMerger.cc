@@ -1,6 +1,6 @@
 //
 // CARAZONE 03c -- FrerProbeMerger: INET StreamMerger + per-member-copy CSV log.
-// See FrerProbeMerger.ned for the log format.
+// See FrerProbeMerger.ned for the log format and the attack parameters.
 //
 #include <fstream>
 #include <map>
@@ -27,7 +27,13 @@ class FrerProbeMerger : public StreamMerger
     std::string nodeName;
     IInterfaceTable *interfaceTable = nullptr;
 
-    struct Counters { long received = 0, accepted = 0, discarded = 0; };
+    // attack (step 6): suppress one member in one zone
+    bool attackEnabled = false;
+    std::string attackMember;
+    simtime_t attackStart, attackStop;
+    double attackProbability = 1;
+
+    struct Counters { long received = 0, accepted = 0, discarded = 0, suppressed = 0; };
     std::map<std::string, Counters> counters;   // per member
     long unloggedStreamed = 0;
 
@@ -38,6 +44,13 @@ class FrerProbeMerger : public StreamMerger
         if (stage == INITSTAGE_LOCAL) {
             nodeName = getContainingNode(this)->getFullName();
             interfaceTable = findModuleFromPar<IInterfaceTable>(par("interfaceTableModule"), this);
+            attackEnabled = par("attackEnabled");
+            attackMember = par("attackMember").stdstringValue();
+            attackStart = par("attackStart");
+            attackStop = par("attackStop");
+            attackProbability = par("attackProbability");
+            if (attackEnabled && attackMember.empty())
+                throw cRuntimeError("attackEnabled=true needs attackMember, e.g. \"frerRR_swRL\"");
             std::string fileName = par("logFile").stdstringValue();
             if (!fileName.empty()) {
                 auto it = openLogs.find(fileName);
@@ -82,8 +95,18 @@ class FrerProbeMerger : public StreamMerger
              << ingress << ',' << seq << ',' << event << '\n';
     }
 
+    bool attackHits(const std::string& member)
+    {
+        if (!attackEnabled || member != attackMember)
+            return false;
+        simtime_t now = simTime();
+        if (now < attackStart || (attackStop >= 0 && now >= attackStop))
+            return false;
+        return attackProbability >= 1 || uniform(0, 1) < attackProbability;
+    }
+
   public:
-    // same as PacketFilterBase::pushPacket, plus one log row per member copy
+    // same as PacketFilterBase::pushPacket, plus one log row per member copy and the attack
     virtual void pushPacket(Packet *packet, const cGate *gate) override
     {
         Enter_Method("pushPacket");
@@ -91,8 +114,16 @@ class FrerProbeMerger : public StreamMerger
         checkPacketStreaming(nullptr);
         std::string member, stream;
         bool tracked = isMember(packet, member, stream);
-        if (tracked)
+        if (tracked) {
             counters[member].received++;
+            if (attackHits(member)) {         // attack: this copy never reaches elimination
+                writeRow(packet, member, stream, "suppressed");
+                counters[member].suppressed++;
+                handlePacketProcessed(packet);
+                PacketFilterBase::dropPacket(packet, OTHER_PACKET_DROP);
+                return;
+            }
+        }
         emit(packetPushedInSignal, packet);
         if (matchesPacket(packet)) {          // first copy of this sequence number
             if (tracked) { writeRow(packet, member, stream, "accepted"); counters[member].accepted++; }
@@ -124,6 +155,7 @@ class FrerProbeMerger : public StreamMerger
             recordScalar((member + ":received").c_str(), c.received);
             recordScalar((member + ":accepted").c_str(), c.accepted);
             recordScalar((member + ":discarded").c_str(), c.discarded);
+            recordScalar((member + ":suppressed").c_str(), c.suppressed);
         }
         if (unloggedStreamed > 0)
             EV_WARN << "FrerProbeMerger: " << unloggedStreamed << " streamed packets were not logged\n";
