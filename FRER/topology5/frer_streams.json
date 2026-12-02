@@ -1,0 +1,116 @@
+{
+  "C": {
+    "stream": "frerC",
+    "talker": "brakeECU",
+    "listener": "centralCompute",
+    "port": 1000,
+    "interval": "1ms",
+    "split": "swFL",
+    "merge": "swC",
+    "short": [
+      "swFL",
+      "swC"
+    ],
+    "long": [
+      "swFL",
+      "swFR",
+      "swC"
+    ],
+    "members": {
+      "frerC_swFL": "short",
+      "frerC_swFR": "long"
+    }
+  },
+  "FL": {
+    "stream": "frerFL",
+    "talker": "centralCompute",
+    "listener": "zcFL",
+    "port": 2001,
+    "interval": "1ms",
+    "split": "swC",
+    "merge": "swFL",
+    "short": [
+      "swC",
+      "swFL"
+    ],
+    "long": [
+      "swC",
+      "swFR",
+      "swFL"
+    ],
+    "members": {
+      "frerFL_swC": "short",
+      "frerFL_swFR": "long"
+    }
+  },
+  "FR": {
+    "stream": "frerFR",
+    "talker": "centralCompute",
+    "listener": "zcFR",
+    "port": 2002,
+    "interval": "1ms",
+    "split": "swC",
+    "merge": "swFR",
+    "short": [
+      "swC",
+      "swFR"
+    ],
+    "long": [
+      "swC",
+      "swFL",
+      "swFR"
+    ],
+    "members": {
+      "frerFR_swC": "short",
+      "frerFR_swFL": "long"
+    }
+  },
+  "RL": {
+    "stream": "frerRL",
+    "talker": "centralCompute",
+    "listener": "zcRL",
+    "port": 2003,
+    "interval": "1ms",
+    "split": "swC",
+    "merge": "swRL",
+    "short": [
+      "swC",
+      "swFL",
+      "swRL"
+    ],
+    "long": [
+      "swC",
+      "swFR",
+      "swRR",
+      "swRL"
+    ],
+    "members": {
+      "frerRL_swFL": "short",
+      "frerRL_swRR": "long"
+    }
+  },
+  "RR": {
+    "stream": "frerRR",
+    "talker": "centralCompute",
+    "listener": "zcRR",
+    "port": 2004,
+    "interval": "1ms",
+    "split": "swC",
+    "merge": "swRR",
+    "short": [
+      "swC",
+      "swFR",
+      "swRR"
+    ],
+    "long": [
+      "swC",
+      "swFL",
+      "swRL",
+      "swRR"
+    ],
+    "members": {
+      "frerRR_swFR": "short",
+      "frerRR_swRL": "long"
+    }
+  }
+}
