@@ -466,7 +466,7 @@ Independent bit errors do not create a shared common-mode signal for residuals t
 
 The 23-run no-BER early-check dataset and 63-run BER-aware early-check analysis are diagnostic datasets using provisional 100 ms windows and standalone within-zone features. They are not the final trainable FRER dataset: there are no sibling residuals, and the features have not been aligned with `extract_features.py`.
 
-The within-zone Step 7/8 diagnostic data has been generated, but the final trainable FRER dataset is not ready. The next step is to use the project's `extract_features.py`, align its window duration and fixed columns with the gPTP pipeline, and calculate within-zone, cross-zone residual and combined feature sets from the existing benign/delay runs. Additional runs should follow only if the coverage audit or final extractor requires them; freeze the schema before treating rows as final training data. The 03b dataset-depth work remains independent and can continue alongside this.
+At the time of the earlier Step 7/8 analysis, the final trainable FRER dataset was not ready. This was resolved in Step 9: `frer_extract.py` generated the comparison dataset and within-zone, residual-only and combined feature sets were evaluated. The larger integrated multiclass dataset and the 03b dataset-depth work remain separate project work.
 
 The original handoff target for the core of 03b and 03c was Friday, 4 December 2026. This is the project target, not evidence that the remaining delay dataset and comparison are complete.
 
@@ -493,7 +493,7 @@ For the final delay curve, `skew_mean` is the only feature that retains useful s
 
 The table shows a smooth strength curve: 2 µs is readily detected, 1 µs is partly detected, 0.5 µs is mostly missed and 0.25 µs is nearly invisible to the within-zone MLP. For 1 µs, recall falls from 0.67 under low load to 0.27 under high load; for 0.5 µs it falls from 0.51 to 0.12. At 2 µs, the per-seed values are not monotonic (0.99/0.80/1.00), so describe the load trend as strongest for the subtler 1 and 0.5 µs cases rather than claiming every delay level falls monotonically.
 
-The reported false-alarm rate for the delay MLP is 0.13–0.24%. At 1 µs, `skew_mean` alone has AUC 0.929 while MLP recall is 0.45; this gap suggests the MLP is conservative on minority attack windows. Class weighting and validation-based threshold selection are planned for Step 9. The claim that class imbalance is the cause is an interpretation to test, not yet a demonstrated fix.
+The reported false-alarm rate for the delay MLP is 0.13–0.24%. At 1 µs, `skew_mean` alone has AUC 0.929 while MLP recall is 0.45; this gap suggested the MLP was conservative on minority attack windows. Step 9 addressed imbalance by oversampling attack rows in training. The completed feature-set results are reported in §8.13; threshold selection for deployment remains a separate operating-point choice.
 
 #### Step 7 and 8 checklist conclusion
 
@@ -507,7 +507,92 @@ Thus strong FRER attacks can be detected within one zone. Sub-microsecond delay 
 
 #### Step 9 and dataset status
 
-The 124-run Step 7/8 analysis is diagnostic evidence, not the final integrated FRER dataset. Step 9 must align `extract_features.py` with the gPTP window/column schema and build three comparable feature sets: within-zone only, residuals only, and both. It should use the same run-level held-out evaluation, address rare attack windows (class weighting and threshold tuning on training/validation data), and report recall/false alarms by delay strength and BER/load seed. Then test whether residuals are at least as good as within-zone features and whether they add value specifically for subtle delay.
+The 124-run Step 7/8 analysis was diagnostic evidence, not the final integrated FRER dataset. Step 9 has since built and evaluated the three comparable feature sets—within-zone, residual-only and combined—using run-grouped validation; see §8.12–8.13. The original Step 7/8 results remain useful for the within-zone delay curve but should not be mistaken for the final Step 9 comparison.
 
-The 124 total is consistent with 63 BER-aware suppression runs + 60 delay-sweep runs + one 5 µs demo. Confirm that accounting against the manifest; it does not by itself resolve the 63-run versus 90-run planned suppression matrix gap recorded in §8.10. The original handoff target for core 03b/03c work remains Friday, 4 December 2026; Step 9 is the remaining central evaluation, not yet complete.
+The 124 total is consistent with 63 BER-aware suppression runs + 60 delay-sweep runs + one 5 µs demo. Confirm that accounting against the manifest; it does not by itself resolve the 63-run versus 90-run planned suppression matrix gap recorded in §8.10. The original handoff target for core 03b/03c work remains Friday, 4 December 2026; Step 9's FRER feature-set comparison is now complete, while the broader integrated multiclass dataset and remaining 03b work should be tracked separately.
+
+### 8.12 Step 9 — FRER feature extraction and sibling residuals
+
+`frer_extract.py` is the bridge from the C++ probe's per-copy `.frer.csv` logs to a classifier-ready FRER table. It produces one record for each run, zone and time window. The FRER feature-set comparison using this extraction is now complete; the broader integrated multiclass dataset remains a separate project step.
+
+#### Windowing, features and labels
+
+The script defaults to 250 ms windows with a 125 ms stride, so neighboring windows overlap by half. It computes a window for all five zones before moving on, allowing each zone to be compared with its siblings in that same time interval. The grid starts at exact stride multiples. This is the schema stated in the script; the earlier Step 7/8 diagnostic tables used 100 ms windows and should not be conflated with this Step 9 extraction.
+
+Each zone-window has 22 within-zone features, all derived from observable `accepted` and `discarded` events at that zone's merge switch:
+
+- Per-member copy counts and sequence deviation from the expected count.
+- Accepted-frame count, single-path count and fraction, duplicate ratio, and out-of-order count.
+- Fraction of frames whose long-path copy arrived first.
+- Long-minus-short arrival skew statistics: mean, standard deviation, minimum and maximum.
+- Short- and long-path cadence mean, standard deviation and maximum gap.
+- Timeout and duplicate/out-of-order flags.
+
+The attack log events `suppressed` and `delayed` are used only to create ground-truth labels. A window is labelled redundancy (class 4) only for the attacked target zone when such an event occurs in that window; all other zone-windows are benign (class 0). Thus attack labels are not leaked into the measured features. Run metadata retains attack type, strength and seed for sliced evaluation.
+
+This preserves useful count information alongside fractions. For example, a single missing copy in a window of roughly 250 frames can look tiny as a fraction, while `single_count = 1` still records the event. The two measures support evaluating weak suppression in the presence of BER. Delay attacks, by contrast, do not intentionally remove copies, so their main observable signal is in the skew and arrival-order features. Sequence anomaly flags are included for future robustness; they may remain zero in the current traffic and attack runs.
+
+#### Sibling residual construction
+
+For every within-zone feature, the script creates a corresponding `sibling_residual_frer_*` value:
+
+`target zone's feature − median(feature in the other four zones, same run and window)`
+
+The median gives a reference from the four sibling zones and is less sensitive than a mean to one unusual sibling. The `frer_*` columns answer whether a zone's own observed FRER behavior looks unusual; residual columns ask whether it differs from the rest of the vehicle at that moment. `frer_active` is 1 for these FRER rows. It reserves a fixed schema so FRER and gPTP-only rows can later be combined, with inactive FRER columns represented as zero.
+
+The extraction code also checks that an attacked run's labels occur only in its target zone, that zones have equal window counts, and that feature columns contain no NaNs. It skips logs that end materially before their expected simulation limit so an interrupted run is not mistaken for benign data. These are dataset-integrity checks, not model-performance results.
+
+#### Comparison design and status
+
+The completed comparison uses within-zone FRER features only, sibling residuals only, and both together. Validation is five-fold cross-validation grouped by simulation run, so no window from a held-out run appears in training. Attack rows are oversampled in training. The MLP is the planned model; logistic regression is included as a cross-check. Results are reported below. The future real-time C++ collector should reproduce the observable features; the attack-only `suppressed`/`delayed` labels must remain unavailable to that collector.
+
+### 8.13 Step 9 — FRER residual comparison (complete)
+
+#### Dataset and validation
+
+The comparison contains 33,360 zone-windows from 120 runs, including 1,926 attack windows. It evaluates three input sets: 22 within-zone features, 22 sibling residuals, and the combined 44 features. Five-fold validation is grouped by run to prevent windows from the same run leaking across train and test. Attack rows are oversampled in training to balance the classes. Logistic regression serves as a cross-check against the MLP.
+
+#### MLP results
+
+| Metric | Within-zone | Residual-only | Both |
+|---|---:|---:|---:|
+| All attacks, AUC | **0.933** | 0.900 | 0.924 |
+| Suppression, AUC | **0.967** | 0.964 | 0.956 |
+| Delay, AUC | **0.903** | 0.844 | 0.896 |
+
+| Attack strength | Within-zone recall | Residual-only recall | Both recall |
+|---|---:|---:|---:|
+| Suppression p = 1 | 1.00 | 1.00 | 1.00 |
+| Suppression p = 0.2 | 1.00 | 1.00 | 1.00 |
+| Suppression p = 0.01 | 0.77 | 0.77 | 0.72 |
+| Delay 2 µs | 0.95 | 0.89 | 0.99 |
+| Delay 1 µs | 0.89 | 0.90 | 0.91 |
+| Delay 0.5 µs | **0.81** | 0.66 | 0.79 |
+| Delay 0.25 µs | **0.34** | 0.24 | 0.30 |
+
+Logistic regression showed the same overall pattern: the feature-set results were within approximately 0.01 of one another, and within-zone was not outperformed. The reported false-alarm rate was about 5% across feature sets. This is associated with training on balanced classes; deployment thresholds should be chosen for the intended false-alarm/recall tradeoff using held-out validation data. AUC is useful here because it compares ranking quality independently of a single threshold.
+
+#### Why sibling residuals did not help
+
+Benign `skew_mean` correlations between zones in the same window range from −0.06 to +0.03, effectively no window-by-window shared movement. Subtracting the sibling median reduced standard deviation only slightly:
+
+| Zone | Before residual | After sibling-median residual |
+|---|---:|---:|
+| FL | 0.222 µs | 0.216 µs |
+| FR | 0.221 µs | 0.211 µs |
+| RL | 0.360 µs | 0.331 µs |
+| RR | 0.454 µs | 0.429 µs |
+| C | 2.196 µs | 2.179 µs |
+
+In this traffic model, each zone's FRER timing is mainly affected by cross-traffic and bit errors on its own links. The per-seed load changes the noise level but does not move all zones together window by window. With little common-mode variation to cancel, sibling subtraction removes little local noise and may add noise from the other zones. This explains why residual-only performance is similar or worse. It is a measured property of the tested setup, not evidence that residuals can never help under different shared disturbances.
+
+This differs from gPTP: the zones follow a common grandmaster, so sibling comparisons expose divergence from a shared network reference. The results support using cross-zone residuals for gPTP and local features for FRER in the current architecture and traffic model.
+
+#### Interpretation, limits and report conclusion
+
+The FRER residual criterion is not met as “residuals improve detection.” The practical criterion is satisfied in the limited sense that residuals are not required for effective FRER detection in this setup: within-zone features match or outperform them overall, including for sub-microsecond delay. The final report should state the result directly rather than force a positive residual finding. The two difficult cases—1% suppression at high BER and 0.25 µs delay—remain hard within one zone, and residuals did not recover their signal.
+
+The conclusion is limited to the modeled benign traffic, where cross-traffic is independent by zone. A shared disturbance, such as a network-wide burst or congestion on a ring link used by several zones, could create common-mode variation and change the result; this is suitable future work, not a reason to introduce such traffic merely to make residuals appear useful. Zone C also has much larger skew variation (2.196 µs standard deviation) than corner zones because its stream shares links with periodic camera and lidar traffic. This zone-specific baseline should be noted in the report.
+
+Practical implication: FRER detection can run locally at each zone controller, without sibling feature exchange, while the combined project dataset retains residual columns needed for gPTP and for a consistent schema. The experiment's answer is protocol-dependent: gPTP benefits from sibling residuals; FRER, under the tested local-disturbance conditions, does not.
 
