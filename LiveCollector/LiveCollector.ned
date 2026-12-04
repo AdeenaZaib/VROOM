@@ -27,6 +27,13 @@ simple LiveCollector
         double frerPeriod @unit(s) = default(1ms);      // stream period ("interval" in frer_streams.json)
         double frerGrace @unit(s) = default(1ms);       // close a FRER window at w1 + grace (= TIMEOUT)
         double frerFrameHorizon @unit(s) = default(1s); // keep a frame this long after its first copy
+        // ---- D5 / D8 skew calibration and trend (FEATURE_MAP section 5b, zone_norm.py) ----
+        double calibStart @unit(s) = default(1s);       // first calibration window start
+        double scoreStart @unit(s) = default(3s);       // first scored window start
+        double spreadFloorUs = default(0.1);            // minimum calib spread (us)
+        double madScale = default(1.4826);
+        double ewmaLambda = default(0.2);
+        int sumN = default(8);
         // features: <resultdir>/<run>.live_frer_features.csv
         bool writeFeatures = default(true);
 }

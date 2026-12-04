@@ -282,6 +282,7 @@ For the latency figures, define "attack start" per class from these same times.
 | P5 | FRER copies > 1 ms late | See section 5. |
 | P6 | Fill state | Forward-fill per zone, starting at the first window of the run. |
 | P8 | `timeChanged` from `clock.underlyingClock` also reaches a listener on `clock` (signal propagation) but is **not** in the `.vec` (`localSignal`) | Accept a `timeChanged` only if its source is the node's `clock` module. |
+| P9 | The offline extractors read CSVs with pandas' default float parser, which is not correctly rounded: ~1.4 % of `.frer.csv` time stamps are one last bit off (≤ 1.8e-15 s). The collector parses exactly. Effect on the dataset: skew-derived columns carry ~1e-9 noise (`frer_skew_dev`, `_ewma`, `_sum8`), immaterial for the model. | Parity test parses the offline side exactly (`compare_frer.py` default, `float_precision="round_trip"`); `--dataset-parse` shows the dataset-parser difference. |
 | P7 | Reference CSV is stale | `CombinedExtraction/test_features.csv` was made before the latest pipeline changes (no `ber`, `load_us`, `frer_label`, `target_path`). Regenerate it with the current `extract_combined.py` on the parity run first. |
 
 ## 9. Handoff vs code

@@ -25,7 +25,12 @@
 // w1 + frerGrace (so a frame first seen just before w1 still gets its second copy) and computed by
 // scanning the stored events of that window, exactly like the offline searchsorted cuts.
 // Times are taken from the same decimal string the CSV holds (strtod), so every comparison and
-// difference is the same double operation as in Python. No events are scheduled and no random numbers are used, so the
+// difference is the same double operation as in Python.
+//
+// Step 3: D5/D8 as zone_norm.py (FEATURE_MAP section 5b): per zone a frozen calibration from the
+// run's own windows starting at calibStart .. scoreStart - window (median, max(1.4826*MAD, floor)),
+// then from scoreStart on frer_skew_dev, frer_skew_ewma (decays on windows without skew) and
+// frer_skew_sum8. All three are 0 before scoreStart. No events are scheduled and no random numbers are used, so the
 // collector cannot change the simulation.
 //
 #include <algorithm>
@@ -92,11 +97,19 @@ class LiveCollector : public cSimpleModule, public cListener
         long evictedMaxSeq = -1;                          // frames up to here were dropped
         std::deque<std::pair<double, long>> accepted;     // (time, seq), time order
         std::deque<double> discarded;
+        // D5 / D8
+        std::vector<double> calib;                        // skew_mean of calibration windows with skew
+        bool calibrated = false, calibOk = false;
+        double calibMedian = 0, calibSpread = 0;
+        double ewma = 0;
+        std::vector<double> devHistory;                   // dev of every scored window
     };
     std::map<std::string, std::pair<int, int>> memberMap; // member -> (zone index, path)
     std::vector<FrerZone> frerZones;
     double window = 0.25, step = 0.125, outputFrom = 1.0;
     double frerPeriod = 1e-3, frerGrace = 1e-3, frerFrameHorizon = 1.0;
+    double calibStart = 1.0, scoreStart = 3.0, spreadFloorUs = 0.1, madScale = 1.4826, ewmaLambda = 0.2;
+    int sumN = 8;
     cMessage *frerTimer = nullptr;
     long frerNextWindow = 0;                              // index k of the next window to close
     long frerRows = 0;
@@ -155,6 +168,12 @@ class LiveCollector : public cSimpleModule, public cListener
         frerPeriod = par("frerPeriod").doubleValue();
         frerGrace = par("frerGrace").doubleValue();
         frerFrameHorizon = par("frerFrameHorizon").doubleValue();
+        calibStart = par("calibStart").doubleValue();
+        scoreStart = par("scoreStart").doubleValue();
+        spreadFloorUs = par("spreadFloorUs").doubleValue();
+        madScale = par("madScale").doubleValue();
+        ewmaLambda = par("ewmaLambda").doubleValue();
+        sumN = par("sumN").intValue();
         {
             std::stringstream ms(par("frerMembers").stdstringValue());
             std::string entry;
@@ -184,7 +203,7 @@ class LiveCollector : public cSimpleModule, public cListener
             featFrer << "zone_name,window_start,window_end";
             for (const char *f : FRER_COLUMNS)
                 featFrer << ",frer_" << f;
-            featFrer << '\n';
+            featFrer << ",frer_skew_dev,frer_skew_ewma,frer_skew_sum8\n";
         }
 
         if (par("writeRaw").boolValue()) {
@@ -387,12 +406,59 @@ class LiveCollector : public cSimpleModule, public cListener
         return f;
     }
 
+    // numpy median (mean of the two middle values for an even count)
+    static double median(std::vector<double> x)
+    {
+        std::sort(x.begin(), x.end());
+        size_t n = x.size();
+        return n % 2 ? x[n / 2] : (x[n / 2 - 1] + x[n / 2]) / 2;
+    }
+
+    // D5/D8 for one zone's window (zone_norm._one), windows passed in time order
+    void skewTrend(FrerZone& z, double w0, const std::vector<double>& f, double& dev, double& ewma, double& sum8)
+    {
+        double skewMean = f[16], skewMax = f[18], skewMin = f[19];
+        bool has = !(skewMean == 0.0 && skewMin == 0.0 && skewMax == 0.0);
+        dev = ewma = sum8 = 0;
+        if (w0 >= calibStart - 1e-9 && w0 + window <= scoreStart + 1e-9) {
+            if (has) z.calib.push_back(skewMean);
+            return;
+        }
+        if (w0 < scoreStart - 1e-9)
+            return;
+        if (!z.calibrated) {                              // first scored window: freeze the baseline
+            z.calibrated = true;
+            z.calibOk = !z.calib.empty();
+            if (z.calibOk) {
+                z.calibMedian = median(z.calib);
+                std::vector<double> absdev;
+                for (double v : z.calib) absdev.push_back(std::fabs(v - z.calibMedian));
+                z.calibSpread = std::max(madScale * median(absdev), spreadFloorUs);
+            }
+            else   // zone_norm.py raises here; live: no baseline -> dev stays 0
+                EV_WARN << "LiveCollector: zone " << z.name << " has no calibration window with skew" << EV_ENDL;
+        }
+        if (has && z.calibOk)
+            dev = (skewMean - z.calibMedian) / z.calibSpread;
+        z.ewma = ewmaLambda * dev + (1 - ewmaLambda) * z.ewma;
+        ewma = z.ewma;
+        z.devHistory.push_back(dev);
+        size_t from = z.devHistory.size() > (size_t)sumN ? z.devHistory.size() - sumN : 0;
+        for (size_t i = from; i < z.devHistory.size(); i++)   // python sum(): left to right from 0
+            sum8 += z.devHistory[i];
+    }
+
     // close window k: features for every zone, then drop what no later window needs
     void closeFrerWindow(long k)
     {
         double w0 = k * step, w1 = w0 + window;
         for (auto& z : frerZones) {
             std::vector<double> f = frerWindowFeatures(z, w0, w1);
+            double dev, ewma, sum8;
+            skewTrend(z, w0, f, dev, ewma, sum8);
+            f.push_back(dev);
+            f.push_back(ewma);
+            f.push_back(sum8);
             if (featFrer.is_open() && w0 >= outputFrom - 1e-9) {
                 char buf[40];
                 featFrer << z.name << ',' << w0 << ',' << w1;
