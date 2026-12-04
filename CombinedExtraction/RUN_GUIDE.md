@@ -161,6 +161,17 @@ Expected rows: 322 × 355 = 114,310. Attacked rows ≈ drift 2,485, gPTP delay 1
 starvation 1,148, FRER ≤ 3,570; benign ≈ 94%.
 
 ## 7. Known extraction changes (no re-simulation needed)
-- `stale_clock_ms` in `extract_features_v2.py` depends on seed phase (124.97 ms vs 0.05 ms in benign
-  windows); it will be replaced by the largest clock-update gap inside the window. This only changes
-  extraction, so the simulations can run now.
+- **Done (4 Dec):** `stale_clock_ms` in `extract_features_v2.py` is now the largest clock-update gap
+  inside the window (window edges included, max over the zone's nodes). The old value depended on
+  the seed phase (124.97 ms vs 0.05 ms in benign windows); the new one is 125 ms in benign windows
+  whatever the phase. Copy the new `extract_features_v2.py` into `fyp/` before extracting.
+- **Done (4 Dec):** `stale_pdelay_ms` changed the same way (D-5): largest pdelay-update gap in the window.
+- **Done (4 Dec):** D5 + D8 are a separate step, `zone_norm.py`, run on the extracted CSV. It adds
+  `frer_skew_dev`, `frer_skew_ewma` and `frer_skew_sum8`. Each (run, zone) calibrates its normal
+  skew from its own 1.0–3.0 s and freezes it, so nothing is fitted across runs or folds:
+  ```bash
+  python3 zone_norm.py --data features.csv --out features_norm.csv
+  ```
+  Definitions and decisions: `LiveCollector/FEATURE_MAP.md` sections 5b and 10.
+- No C++ file changes during the campaign. The live collector's FRER hook in `FrerProbeMerger.cc`
+  (Task 32) waits until every batch is finished.

@@ -17,6 +17,12 @@ One row = one (run, zone, 250 ms window).  Columns:
   run_id, config, seed, intensity, intensity_unit, level, zone, window, t_start,
   run_attack_type, attack_type, is_attack,  + 18 features
 
+4 Dec 2026: stale_clock_ms and stale_pdelay_ms = largest update gap inside the window,
+window edges included (max over the zone's nodes), in ms. Before, they were the time since the
+last sample at the window end, which depended on the message phase relative to the window grid
+(D-5). Extraction-only change: no re-simulation needed. Residuals stay zone - MEAN of the other
+zones (D-2: kept for comparability with Iteration 03; median is tested in the evaluation only).
+
 Usage (from your GPTP folder, after `source setenv`):
   python3 extract_features_v2.py --jobs 4
   python3 extract_features_v2.py --force        # recompute per-run caches
@@ -146,6 +152,23 @@ def stale_ms(series, nodes, at):
     return max(vals) if vals else np.nan
 
 
+def max_gap_ms(series, nodes, lo, hi):
+    """Largest interval inside [lo, hi) without a sample, per node, max over nodes (ms).
+
+    The window edges count as boundaries, so a node with no sample in the window gives the
+    full window length. Unlike stale_ms (time since the last sample at the window end), this
+    does not depend on where the Sync phase falls relative to the window grid.
+    """
+    vals = []
+    for n in nodes:
+        if n in series:
+            t = series[n][0]
+            tw = t[(t >= lo) & (t < hi)]
+            edges = np.concatenate(([lo], tw, [hi]))
+            vals.append(float(np.diff(edges).max()) * 1000)
+    return max(vals) if vals else np.nan
+
+
 def stats3(x, p99=False):
     if len(x) == 0:
         return (np.nan, np.nan, np.nan)
@@ -243,8 +266,10 @@ def compute_features(df, config, seed, meta):
             row["n_pdelay"] = int(sum(
                 ((pdl[n][0] >= lo) & (pdl[n][0] < hi)).sum()
                 for n in nodes if n in pdl))
-            row["stale_clock_ms"]  = stale_ms(clkz, nodes, hi)
-            row["stale_pdelay_ms"] = stale_ms(pdl, nodes, hi)
+            # stale_*_ms: largest update gap inside the window (was: time since the last update
+            # at the window end, which depended on the message phase)
+            row["stale_clock_ms"]  = max_gap_ms(clkz, nodes, lo, hi)
+            row["stale_pdelay_ms"] = max_gap_ms(pdl, nodes, lo, hi)   # D-5
 
             rows.append(row)
 
