@@ -314,8 +314,8 @@ For the latency figures, define "attack start" per class from these same times.
 **Parity rule:** the parity test (Task 35) covers the **model input columns** (section 11), plus
 the two integrity flags used as rules. Columns that no model uses are not required to match.
 
-Task 32 done (4 Dec). Next: Task 33, collector (`LiveCollector/`), started in `fyp_live/` with
-`--network=LiveRing` so no campaign file changes.
+Task 32 done (4 Dec). **Tasks 33–35 done (4 Dec):** the collector (`LiveCollector.cc`, network
+`LiveRing`, run with `--network=LiveRing`) computes all model inputs live — see section 12.
 
 ## 11. Column count and model inputs
 
@@ -329,3 +329,41 @@ Task 32 done (4 Dec). Next: Task 33, collector (`LiveCollector/`), started in `f
 | **Total** | **83** | **36** | **22** (23 with sum8) |
 
 The collector must compute the 36 + 22 (+1) model inputs and the two integrity flags.
+
+## 12. Live collector status (4 Dec 2026)
+
+Files (`LiveCollector/`): `LiveCollector.cc/.ned`, `LiveRing.ned`, plus `FRER/topology5/FrerCopyEvent.h`
+and the `FrerProbeMerger` signals (Task 32). Build in `fyp_live/` (copy of `fyp/`), run with
+`--network=LiveRing`; outputs per run in the result dir:
+
+| File | Content |
+|---|---|
+| `<run>.live_frer_features.csv` | per zone and window from 1.0 s: 22 `frer_*` + `frer_skew_dev`, `frer_skew_ewma`, `frer_skew_sum8` |
+| `<run>.live_gptp_features.csv` | per zone and window from 1.0 s: 18 gPTP features + 18 `_xzresid` |
+| `<run>.live_gptp.csv`, `<run>.live_frer.csv` | raw inputs (parity checks only; `writeRaw = false` to switch off) |
+
+How it works (details in the code header):
+- One listener at the network; `timeChanged` only from the zone nodes' own `clock` (P8) and the master.
+- Master time interpolated like `np.interp` (P1): a clock sample waits ≤ 12.5 ms for the next master
+  sample; a gPTP window closes when a master sample at or after its end arrives.
+- FRER window k closes at `w1 + 1 ms` (self-message); windows ending at the run end close in `finish()`.
+- D5/D8 per zone in the collector (frozen calibration 1.0–3.0 s, scoring from 3.0 s).
+- gPTP residuals: all 5 zones in the same module at the same window close (Task 34, no exchange).
+- No RNG use, no effect on the simulation: `.frer.csv` byte-identical to the campaign in every test.
+
+**Parity test (Task 35, `run_parity.sh` + `parity_test.py`): PASS, 10 of 10 runs SAME in every check**
+(inputs FRER, inputs gPTP, 25 FRER columns, 36 gPTP columns, campaign `.frer.csv`):
+Benign r4 (highest BER) and r5 (high load), Drift 100 ppm r2, gPTP Delay 200 ns r4 and 20000 ns r0,
+Starve 250 ms r6 and 4000 ms r1, FRER suppression p = 0.01 r4 and p = 1.0 r3, FRER delay 2 µs r5.
+Tolerances: relative 1e-9, absolute 1e-3 (offGM, ns) / 1e-6 (others) / 1e-9 (FRER); largest offGM
+difference 1.4e-6 ns. Gap: all three FRER attack runs target zone C members (other zones benign).
+
+Scripts: `check_raw.py` (inputs), `compare_frer.py` (FRER, exact parsing per P9),
+`compare_gptp.py` (gPTP + residuals, needs `opp_scavetool`), `parity_test.py` (all, one table),
+`run_parity.sh` (the 10 runs + test).
+
+Next: **Task 36** — load the trained detectors (36 gPTP / 22 FRER inputs), forward pass in C++ at
+each window close, alerts (zone, protocol, class, window end, confidence) and latency. Needs the
+trained model and its scaler. Run it on a new evaluation campaign (new seeds, in-between strengths,
+varied attack start times; no attack before 3.0 s), not on the training runs.
+
