@@ -30,18 +30,64 @@ on any machine with the same files.
 ## 3. Setting up the second laptop (once)
 
 The two `fyp/` folders must be **identical** (same files, same OMNeT++ 6.4.0, same INET 4.7.0).
+Build `fyp/` from the pushed repo, so both laptops use the same file versions.
 
-1. Adeena zips her `samples/fyp` folder **without** `out/`, the `fyp` executable, `results/`, `results_test/`.
-2. Group mate unzips it to `~/Documents/sim/omnetpp-6.4.0/samples/fyp`, edits the path in `env.sh` if
-   INET is somewhere else, then builds:
+### Folder structure
+```
+~/Documents/sim/omnetpp-6.4.0/samples/
+├── inet-4.7.0/                     INET (already built)
+└── fyp/
+    ├── combined.ini                ← VROOM/CombinedExtraction/
+    ├── run_combined.py             ← VROOM/CombinedExtraction/
+    ├── extract_combined.py         ← VROOM/CombinedExtraction/
+    ├── SETUP.md, RUN_GUIDE.md      ← VROOM/CombinedExtraction/
+    ├── extract_features_v2.py      ← VROOM/GPTP/topology5/
+    ├── ZonalRingTopology.ned       ← VROOM/FRER/topology5/
+    ├── RobustGptp.cc / .ned        ← VROOM/FRER/topology5/
+    ├── FrerProbeMerger.cc / .ned   ← VROOM/FRER/topology5/
+    ├── env.sh                      (create, step 2)
+    ├── frer/
+    │   ├── attacks.ini             ← VROOM/FRER/topology5/
+    │   ├── frer.ini                ← VROOM/FRER/topology5/
+    │   ├── omnetpp.ini             ← VROOM/FRER/topology5/
+    │   ├── frer_streams.json       ← VROOM/FRER/topology5/
+    │   └── frer_extract.py         ← VROOM/FRER/topology5/
+    │
+    │   created by the build / runs (never copy these between laptops):
+    ├── Makefile, out/, fyp         build output
+    ├── results/                    simulation results + results/combined_status/
+    └── results_test/               test run
+```
+Do **not** copy the repo's old `Makefile` — `opp_makemake` creates a new one.
+
+### Steps
+1. Pull the repo (`V` = where the VROOM repo is on this laptop):
+   ```bash
+   V=~/Documents/VROOM
+   P=~/Documents/sim/omnetpp-6.4.0/samples/fyp
+   mkdir -p $P/frer
+   cp $V/CombinedExtraction/{combined.ini,run_combined.py,extract_combined.py,SETUP.md,RUN_GUIDE.md} $P/
+   cp $V/GPTP/topology5/extract_features_v2.py $P/
+   cp $V/FRER/topology5/{ZonalRingTopology.ned,RobustGptp.cc,RobustGptp.ned,FrerProbeMerger.cc,FrerProbeMerger.ned} $P/
+   cp $V/FRER/topology5/{attacks.ini,frer.ini,omnetpp.ini,frer_streams.json,frer_extract.py} $P/frer/
+   ```
+2. Create `env.sh` (change the path if INET is elsewhere):
+   ```bash
+   cat > $P/env.sh <<'EOT'
+   export INET=~/Documents/sim/omnetpp-6.4.0/samples/inet-4.7.0
+   export INET_ROOT=$INET
+   EOT
+   ```
+3. Build and check:
    ```bash
    cd ~/Documents/sim/omnetpp-6.4.0 && source setenv
    cd samples/fyp && source env.sh
    opp_makemake -f --deep -O out -I. -I$INET/src -L$INET/src -lINET -DINET_IMPORT
    make MODE=release -j8
-   python3 run_combined.py --dry-run 2>/dev/null | head -1    # must say: 322 runs
+   ls -la fyp                                                     # executable exists
+   python3 run_combined.py --dry-run 2>/dev/null | head -1        # must say: 322 runs
    ```
-3. **Check that both laptops give the same numbers.** Both run this one run and compare
+4. **Check that both laptops give the same numbers.** Both run this one run and compare
    `results_test/test_features.csv` (e.g. the `offGM_absmax_ns` and `frer_skew_*` columns of the first rows).
    If the numbers differ, stop and compare files before running anything else.
    ```bash
@@ -49,6 +95,9 @@ The two `fyp/` folders must be **identical** (same files, same OMNeT++ 6.4.0, sa
          --cmdenv-log-level=warn --result-dir=results_test -f combined.ini -c Combined_Benign -r 2
    python3 extract_combined.py --results results_test --out results_test/test_features.csv
    ```
+
+If the group mate already has an old `fyp/`, rename it (`mv fyp fyp_old`) and follow these steps
+into a fresh folder rather than mixing old and new files.
 
 Note: in zsh, don't put the `./fyp ...` command in a variable and call `$R` — zsh doesn't split it.
 Type it out or use a shell function.

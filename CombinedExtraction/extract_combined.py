@@ -354,11 +354,11 @@ def main():
             if p.exists():
                 return p
             sys.exit(f"{filename} not found: {p}")
-        # Same folder as this script
-        if (HERE / filename).exists():
-            return HERE / filename
-        # Fallback search paths
+        # Search paths in order (frer/ before the script folder, so a stray old
+        # copy in fyp/ root can't shadow the current one)
         for d in fallback_dirs:
+            if d == "HERE":
+                d = HERE
             p = d / filename
             if p.exists():
                 return p
@@ -366,16 +366,19 @@ def main():
         sys.exit(f"{filename} not found in: {', '.join(tried)}")
 
     gptp_ext_path = _find("extract_features_v2.py", a.gptp_dir,
-                          [(HERE / "..").resolve()])
+                          ["HERE", (HERE / "..").resolve()])
     frer_ext_path = _find("frer_extract.py", a.frer_dir,
-                          [(HERE / "frer").resolve(),
+                          [(HERE / "frer").resolve(), "HERE",
                            (HERE / "..").resolve(),
                            (HERE / "../../../FRER/topology5").resolve()])
     frer_streams  = _find("frer_streams.json", a.frer_dir,
-                          [(HERE / "frer").resolve(),
+                          [(HERE / "frer").resolve(), "HERE",
                            (HERE / "..").resolve(),
                            (HERE / "../../../FRER/topology5").resolve()])
 
+    print(f"  gPTP extractor: {gptp_ext_path}")
+    print(f"  FRER extractor: {frer_ext_path}")
+    print(f"  FRER streams:   {frer_streams}")
     meta = _build_combined_meta()
 
     print("=" * 60)
