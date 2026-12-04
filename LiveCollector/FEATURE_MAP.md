@@ -74,21 +74,25 @@ FRER features come from **one stream per zone**, observed at that zone's merge s
 | Peer delay | `<node>.gptp` vector `pdelay:vector` (s) | signal `pdelayChanged` (simtime_t, s) | exists, subscribe |
 | Neighbour rate ratio | `neighborRateRatio:vector` | signal `neighborRateRatioChanged` (double) | exists, subscribe |
 | GM rate ratio | `gmRateRatio:vector` | signal `gmRateRatioChanged` (double) | exists, subscribe |
-| FRER copy (accepted / discarded) | `<run>.frer.csv` rows written by `FrerProbeMerger::writeRow` | **nothing yet**: only a file write | **missing → Task 32** |
-| FRER ground truth (suppressed / delayed) | same CSV | same | labels/latency only, never a feature |
+| FRER copy (accepted / discarded) | `<run>.frer.csv` rows written by `FrerProbeMerger::writeRow` | signal `frerCopy` (payload `carazone::FrerCopyEvent`) from `FrerProbeMerger` | **added in Task 32** |
+| FRER ground truth (suppressed / delayed) | same CSV | signal `frerTruth` (same payload) | labels/latency only, never a feature |
 
-Signal names are from the current INET Gptp docs. Before writing the listener, confirm them in your
-INET 4.7 tree:
+Signal names **confirmed in INET 4.7** (4 Dec, `Gptp.ned` lines 64–70, `ClockBase.ned` 30–31).
+Each statistic records its signal unchanged, so **subscribing to the same signal gives exactly the
+same samples** as the `.vec` file, with one condition (P8):
 
-```
-grep -n "@signal\|@statistic" $INET_ROOT/src/inet/linklayer/ieee8021as/Gptp.ned
-grep -rn "timeChangedSignal" $INET_ROOT/src/inet/clock/base/ClockBase.cc
-```
-
-The statistic records the signal value unchanged, so **subscribing to the same signal gives exactly
-the same samples** as the `.vec` file. That includes extra `timeChanged` events that are not Sync
-corrections (for example oscillator drift changes every 12.5 ms), which is why `n_clock` is ~48
-per window and not ~2 per node. Don't filter them.
+- `timeChanged` is recorded with `source=localSignal(timeChanged)`: only emissions **by the clock
+  module itself**. Signals propagate to ancestors, so a listener on `<node>.clock` also receives the
+  `timeChanged` of `<node>.clock.underlyingClock`. **Accept only `source == <node>.clock`.**
+- **What a node's clock emits** (checked on `results_test/Combined_Benign-#2.vec`): every gPTP
+  correction gives **3 samples at the same sim time**: the old clock time twice, then the corrected
+  time (`SettableClock` + `OscillatorBasedClock`). Plus one at init and one at finish. Syncs arrive every
+  125 ms at a fixed phase (~16 µs after each 0.125 s mark), so each window has 2 corrections =
+  **6 samples per node**: `n_clock` = 6 × nodes (RR 36, RL 30, FR 48, FL/C 54). Keep all three
+  samples, including the duplicate; their order inside one time step doesn't change any formula.
+- `masterClock.clock` has no correction: it emits every 12.5 ms (its RandomDriftOscillator changes),
+  values on a 10 ns tick. These are the points the offline offset interpolates between (P1).
+- `emitClockTimeInterval` (periodic emission) is 0 / unset in our configs: no periodic samples.
 
 `RobustGptp` extends `Gptp`, so it emits the same signals. The gPTP side needs **no
 instrumentation**: a `cIListener` subscribed from the collector is enough, and INET stays untouched.
@@ -259,7 +263,7 @@ For the latency figures, define "attack start" per class from these same times.
 
 | Item | Needed for | Action |
 |---|---|---|
-| FRER per-copy event inside the simulation | all 22 FRER features | **After the campaign** (no C++ changes while batches run). In `FrerProbeMerger` (ours, not INET): next to each `writeRow`, `emit` a signal (e.g. `frerCopy`) with a small `cObject` (time, zone, member, path, seq, event), or call the collector directly. Emit `accepted` / `discarded` for features; `suppressed` / `delayed` on a separate signal for labels only. |
+| FRER per-copy event inside the simulation | all 22 FRER features | **Done (Task 32, 4 Dec).** `FrerProbeMerger` emits `frerCopy` (accepted / discarded) and `frerTruth` (suppressed / delayed) next to each `writeRow`, payload `FrerCopyEvent.h` (time, node, stream, member, seq, event; zone/path via `frer_streams.json`). Nothing is built without a listener; no RNG use. Check passed: `fyp_live` reruns of `Combined_FrerSuppress` run 7 (p = 0.01) and `Combined_FrerDelay` run 0 give byte-identical `.frer.csv`. |
 | Master clock reference | `offGM_*` | No instrumentation: collector looks up `masterClock.clock` and calls `getClockTime()`. |
 | gPTP signals | gPTP features | None: subscribe to `timeChanged`, `pdelayChanged`, `neighborRateRatioChanged`, `gmRateRatioChanged`. |
 | Zone / member / period tables | both | Collector parameters or read `frer_streams.json`. |
@@ -271,12 +275,13 @@ For the latency figures, define "attack start" per class from these same times.
 
 | ID | Risk | Mitigation |
 |---|---|---|
-| P1 | Offline master time is interpolated between its `timeChanged` samples; live reads `getClockTime()` directly. Clocks tick at 10 ns (`nominalTickLength`), so `offGM_*` can differ by ~10 ns. | Tolerance of ~10 ns on `offGM_*` (and their residuals), or interpolate the same way in a parity mode. |
+| P1 | Offline master time is interpolated (np.interp) between its `timeChanged` samples (every 12.5 ms, 10 ns tick); reading `getClockTime()` directly differs by up to ~10 ns (measured: max 9.94 ns, median 2.79 ns). | **Decided (4 Dec): reproduce the offline method.** The collector holds each node clock sample until the next master sample (≤ 12.5 ms) and interpolates with numpy's formula, so `offGM_*` match exactly. Consequence: a gPTP window can only close once a master sample at or after its end has arrived (≤ 12.5 ms extra latency). |
 | P2 | Events at exactly the window boundary | Filter by timestamp, `t < hi`. |
 | P3 | `np.percentile` method | Use linear interpolation at rank `0.99·(n−1)`. |
 | P4 | std definitions | ddof = 0 everywhere; `offGM_std` NaN for n < 2, the others 0.0 for n = 1. |
 | P5 | FRER copies > 1 ms late | See section 5. |
 | P6 | Fill state | Forward-fill per zone, starting at the first window of the run. |
+| P8 | `timeChanged` from `clock.underlyingClock` also reaches a listener on `clock` (signal propagation) but is **not** in the `.vec` (`localSignal`) | Accept a `timeChanged` only if its source is the node's `clock` module. |
 | P7 | Reference CSV is stale | `CombinedExtraction/test_features.csv` was made before the latest pipeline changes (no `ber`, `load_us`, `frer_label`, `target_path`). Regenerate it with the current `extract_combined.py` on the parity run first. |
 
 ## 9. Handoff vs code
@@ -308,7 +313,8 @@ For the latency figures, define "attack start" per class from these same times.
 **Parity rule:** the parity test (Task 35) covers the **model input columns** (section 11), plus
 the two integrity flags used as rules. Columns that no model uses are not required to match.
 
-Still open: **Task 32** (`FrerProbeMerger.cc` signal) — after the campaign, which is done.
+Task 32 done (4 Dec). Next: Task 33, collector (`LiveCollector/`), started in `fyp_live/` with
+`--network=LiveRing` so no campaign file changes.
 
 ## 11. Column count and model inputs
 

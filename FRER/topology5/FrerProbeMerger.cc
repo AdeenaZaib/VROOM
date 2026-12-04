@@ -15,6 +15,8 @@
 #include "inet/protocolelement/redundancy/StreamMerger.h"
 #include "inet/protocolelement/redundancy/StreamTag_m.h"
 
+#include "FrerCopyEvent.h"
+
 namespace carazone {
 
 using namespace inet;
@@ -40,6 +42,10 @@ class FrerProbeMerger : public StreamMerger
     struct Counters { long received = 0, accepted = 0, discarded = 0, suppressed = 0, delayed = 0; };
     std::map<std::string, Counters> counters;   // per member
     long unloggedStreamed = 0;
+
+    // Task 32: live collector input, emitted next to each CSV row (see FrerCopyEvent.h)
+    static simsignal_t frerCopySignal;    // accepted / discarded
+    static simsignal_t frerTruthSignal;   // suppressed / delayed (ground truth)
 
   protected:
     virtual void initialize(int stage) override
@@ -106,6 +112,25 @@ class FrerProbeMerger : public StreamMerger
              << ingress << ',' << seq << ',' << event << '\n';
     }
 
+    // Task 32: same content as the CSV row, as a signal. Independent of logFile, and nothing is
+    // built when no listener is subscribed. Uses no random numbers, so it cannot change a run.
+    void emitCopy(Packet *packet, const std::string& member, const std::string& stream, FrerCopyEvent::Event event)
+    {
+        bool truth = event == FrerCopyEvent::SUPPRESSED || event == FrerCopyEvent::DELAYED;
+        simsignal_t signal = truth ? frerTruthSignal : frerCopySignal;
+        if (!mayHaveListeners(signal))
+            return;
+        FrerCopyEvent e;
+        e.time = simTime();
+        e.node = nodeName;
+        e.stream = stream;
+        e.member = member;
+        auto sequenceNumberInd = packet->findTag<SequenceNumberInd>();
+        e.seq = sequenceNumberInd ? sequenceNumberInd->getSequenceNumber() : -1;
+        e.event = event;
+        emit(signal, &e);
+    }
+
     bool attackHits(const std::string& member)
     {
         if (!attackEnabled || member != attackMember)
@@ -123,14 +148,22 @@ class FrerProbeMerger : public StreamMerger
         bool tracked = isMember(packet, member, stream);
         emit(packetPushedInSignal, packet);
         if (matchesPacket(packet)) {          // first copy of this sequence number
-            if (tracked) { writeRow(packet, member, stream, "accepted"); counters[member].accepted++; }
+            if (tracked) {
+                writeRow(packet, member, stream, "accepted");
+                emitCopy(packet, member, stream, FrerCopyEvent::ACCEPTED);
+                counters[member].accepted++;
+            }
             processPacket(packet);
             handlePacketProcessed(packet);
             emit(packetPushedOutSignal, packet);
             pushOrSendPacket(packet, outputGate, consumer);
         }
         else {                                // duplicate -> eliminated
-            if (tracked) { writeRow(packet, member, stream, "discarded"); counters[member].discarded++; }
+            if (tracked) {
+                writeRow(packet, member, stream, "discarded");
+                emitCopy(packet, member, stream, FrerCopyEvent::DISCARDED);
+                counters[member].discarded++;
+            }
             handlePacketProcessed(packet);
             PacketFilterBase::dropPacket(packet, DUPLICATE_DETECTED);
         }
@@ -149,12 +182,14 @@ class FrerProbeMerger : public StreamMerger
             if (attackHits(member)) {
                 if (attackDelayMode) {        // step 8: hold the copy back, then merge it as usual
                     writeRow(packet, member, stream, "delayed");
+                    emitCopy(packet, member, stream, FrerCopyEvent::DELAYED);
                     counters[member].delayed++;
                     delayedPackets.insert(packet);
                     scheduleAfter(attackDelay, packet);
                 }
                 else {                        // step 6: this copy never reaches elimination
                     writeRow(packet, member, stream, "suppressed");
+                    emitCopy(packet, member, stream, FrerCopyEvent::SUPPRESSED);
                     counters[member].suppressed++;
                     handlePacketProcessed(packet);
                     PacketFilterBase::dropPacket(packet, OTHER_PACKET_DROP);
@@ -207,6 +242,8 @@ class FrerProbeMerger : public StreamMerger
 };
 
 std::map<std::string, std::weak_ptr<std::ofstream>> FrerProbeMerger::openLogs;
+simsignal_t FrerProbeMerger::frerCopySignal = cComponent::registerSignal("frerCopy");
+simsignal_t FrerProbeMerger::frerTruthSignal = cComponent::registerSignal("frerTruth");
 
 Define_Module(FrerProbeMerger);
 

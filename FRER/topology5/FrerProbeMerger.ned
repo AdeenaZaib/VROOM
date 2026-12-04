@@ -38,4 +38,7 @@ simple FrerProbeMerger extends StreamMerger like IPacketFilter
         double attackProbability = default(1.0);    // fraction of that member's copies attacked
         string attackMode = default("drop");        // "drop" (step 6) or "delay" (step 8)
         double attackDelay @unit(s) = default(0s);  // for attackMode = "delay"
+        // Task 32: live collector input, one per CSV row (payload: carazone::FrerCopyEvent)
+        @signal[frerCopy];     // accepted / discarded -> features
+        @signal[frerTruth];    // suppressed / delayed -> labels and latency only
 }
