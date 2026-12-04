@@ -1,7 +1,9 @@
 //
 // CARAZONE 03c -- RobustGptp: INET Gptp + guards for lost gPTP messages. See RobustGptp.ned.
 //
+#include "inet/linklayer/common/InterfaceTag_m.h"
 #include "inet/linklayer/ieee8021as/Gptp.h"
+#include "inet/linklayer/ieee8021as/GptpPacket_m.h"
 
 namespace carazone {
 
@@ -12,6 +14,49 @@ class RobustGptp : public Gptp
   protected:
     long ignoredFollowUps = 0;          // FollowUp whose Sync was lost
     long ignoredPdelayRespFollowUps = 0; // PdelayRespFollowUp whose PdelayResp was lost
+
+    // Sync-starvation attack (03b/03c combined runs): while active, this node ignores the
+    // Sync and FollowUp messages arriving on its slave port. It then neither synchronises nor
+    // forwards Sync to its own master ports, so its whole sync subtree starves -- like cutting
+    // the uplink, but the link stays up: FRER and all data traffic are untouched, and Pdelay
+    // keeps running. Off by default (starveStart < 0).
+    simtime_t starveStart, starveStop;
+    long starvedMessages = 0;
+
+    virtual void initialize(int stage) override
+    {
+        Gptp::initialize(stage);
+        if (stage == INITSTAGE_LOCAL) {
+            starveStart = par("starveStart");
+            starveStop = par("starveStop");
+        }
+    }
+
+    bool starving() const
+    {
+        simtime_t now = simTime();
+        return starveStart >= 0 && now >= starveStart && (starveStop < 0 || now < starveStop);
+    }
+
+    virtual void handleMessage(cMessage *msg) override
+    {
+        if (!msg->isSelfMessage() && starving()) {
+            if (auto packet = dynamic_cast<Packet *>(msg)) {
+                auto interfaceInd = packet->findTag<InterfaceInd>();
+                if (interfaceInd && interfaceInd->getInterfaceId() == slavePortId) {
+                    auto type = packet->peekAtFront<GptpBase>()->getMessageType();
+                    if (type == GPTPTYPE_SYNC || type == GPTPTYPE_FOLLOW_UP) {
+                        EV_WARN << "Sync starvation: ignoring " << msg->getName() << EV_ENDL;
+                        starvedMessages++;
+                        syncReceiverProcess = SyncReceiverProcess();   // no half-finished exchange
+                        delete msg;
+                        return;
+                    }
+                }
+            }
+        }
+        Gptp::handleMessage(msg);
+    }
 
     // Sync lost on a link -> no stored Sync -> INET would dereference nullptr
     virtual void processFollowUp(Packet *packet, const GptpFollowUp *followUp) override
@@ -52,6 +97,7 @@ class RobustGptp : public Gptp
         ClockUserModuleBase::finish();
         recordScalar("ignoredFollowUps", ignoredFollowUps);
         recordScalar("ignoredPdelayRespFollowUps", ignoredPdelayRespFollowUps);
+        recordScalar("starvedMessages", starvedMessages);
     }
 };
 

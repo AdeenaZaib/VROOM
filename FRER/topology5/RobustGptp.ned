@@ -9,6 +9,10 @@
 //
 // Used only in the FRER configs:  **.gptp.typename = "RobustGptp"
 //
+// Also implements the gPTP-only Sync-starvation attack (combined runs): between starveStart and
+// starveStop the node ignores Sync/FollowUp on its slave port, so it and its sync subtree starve,
+// while the link (and FRER on it) stays up. Off by default.
+//
 import inet.linklayer.ieee8021as.Gptp;
 import inet.linklayer.contract.IGptp;
 
@@ -16,4 +20,6 @@ module RobustGptp extends Gptp like IGptp
 {
     parameters:
         @class(carazone::RobustGptp);
+        double starveStart @unit(s) = default(-1s);   // < 0: no starvation
+        double starveStop @unit(s) = default(-1s);    // < 0: until the end of the run
 }

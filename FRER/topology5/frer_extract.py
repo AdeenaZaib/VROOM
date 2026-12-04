@@ -34,7 +34,9 @@ Features per zone and window (all computed from the zone's own merge switch):
 
 Labels: a window is labelled "redundancy" (4) in the TARGET zone if it contains copies that the
 attack suppressed or delayed; every other window is benign (0). attack_type / strength / seed
-columns keep the details (suppress p=0.2, delay d=0.5us, seed 0/1/2) for per-strength results.
+columns keep the details (suppress p=0.2, delay d=0.5us, seed = condition) for per-strength results.
+frer_label (benign / suppression / delay) and target_path (short / long / none) are set on the
+labelled windows only: one "redundancy" class in the main label, the FRER kind as a sub-label.
 
 Usage:
   python3 frer_extract.py --results results_ber/ --out frer_features.csv
@@ -178,6 +180,7 @@ def interval_s(text):
 def build(results, window, stride, default_limit):
     meta = json.loads((HERE / "frer_streams.json").read_text())
     member_zone = {mem: z for z, m in meta.items() for mem in m["members"]}
+    member_role = {mem: r for m in meta.values() for mem, r in m["members"].items()}
     rows, skipped = [], []
     logs = sorted(Path(results).glob("*.frer.csv"))
     if not logs:
@@ -210,7 +213,12 @@ def build(results, window, stride, default_limit):
                        "target_zone": ZONE_IDS[target] if target else -1, "window_start": w0,
                        "label": CLASS_IDS["redundancy"] if (z == target and hit[z]) else CLASS_IDS["benign"],
                        "attack_type": info["attack_type"], "strength": info["strength"],
-                       "seed": info["seed"], "frer_active": 1}
+                       "seed": info["seed"], "frer_active": 1,
+                       # sub-label and attacked path (decision A2 / review point 8): only set on
+                       # windows that are labelled as an attack, "benign" / "none" elsewhere
+                       "frer_label": ({"suppress": "suppression", "delay": "delay"}[info["attack_type"]]
+                                      if (z == target and hit[z]) else "benign"),
+                       "target_path": (member_role[info["member"]] if (z == target and hit[z]) else "none")}
                 rec.update(per_zone[z])
                 for f in FEATURES:
                     others = [per_zone[o][f] for o in meta if o != z]

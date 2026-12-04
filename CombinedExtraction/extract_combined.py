@@ -12,12 +12,15 @@ Output: one row per (run, zone, window) with:
   - 22 FRER features + 22 FRER sibling residuals   = 44 FRER columns
   - gptp_active, frer_active flags (both = 1 for combined runs)
   - unified attack_label: 0=benign, 1=delay, 2=drift, 3=starvation, 4=redundancy
+  - frer_label (benign / suppression / delay) and target_path (short / long / none):
+    FRER sub-label and attacked path, set on redundancy windows only
+  - ber, load_us: the run's condition (repetition -> CONDITIONS)
 
 Pipeline:
   1. Run gPTP feature extraction (from extract_features_v2.py logic)
   2. Run FRER feature extraction (from frer_extract.py)
   3. Add gPTP cross-zone residuals
-  4. Join by (run_stem, zone_name, window_start)
+  4. Inner join by (full run name, repetition, zone, window start)
   5. Write combined_features.csv
 
 Usage (after running simulations):
@@ -43,6 +46,12 @@ STARVE_START = 5.0625
 DRIFT_PPM   = [100, 200, 500, 1000, 2000]
 DELAY_NS    = [200, 500, 1000, 5000, 20000]
 STARVE_MS   = [250, 500, 1000, 2000, 4000]
+
+# Run conditions: repetition r of every Combined_* config = CONDITIONS[r] = (BER, load).
+# Keep in sync with CONDITIONS in frer/gen_topology.py (decision A3: BER and load separated,
+# "cross" grid: r 0-4 vary BER at mid load, r 5-6 vary load at mid BER).
+CONDITIONS = [(1e-10, 150), (1e-9, 150), (1e-8, 150), (1e-7, 150), (5e-7, 150),
+              (1e-8, 300), (1e-8, 75)]   # load = mean best-effort inter-arrival in us
 
 # CLASS_IDS for the unified label (same as frer_extract.py)
 CLASS_IDS = {"benign": 0, "delay": 1, "drift": 2, "starvation": 3, "redundancy": 4}
@@ -211,13 +220,12 @@ def extract_frer_part(results_dir, frer_extractor_path, frer_streams_path):
 
     print(f"  found {len(frer_files)} .frer.csv files for FRER extraction")
 
-    # frer_extract.build(results, window, stride, default_limit)
-    # reads all *.frer.csv under `results`.  We call it directly.
-    try:
-        df = ext.build(str(rdir), 0.25, 0.125, 10.0)
-    except Exception as e:
-        print(f"  build() failed ({e}), using fallback extractor")
-        df = _frer_extract_fallback(rdir, frer_files, frer_streams_path, ext)
+    # frer_extract.build(results, window, stride, default_limit) reads all *.frer.csv under
+    # `results`, computes the features PER ZONE, the sibling residuals (median of the other
+    # zones) and the ground-truth label. No fallback: a re-implementation mixed the zones and
+    # lost the labels, so a failure here must stop the extraction instead of hiding.
+    df = ext.build(str(rdir), 0.25, 0.125, RUN_END)
+    df = df[df["run"].str.startswith("Combined_")]
 
     if df is None or df.empty:
         return pd.DataFrame()
@@ -225,57 +233,6 @@ def extract_frer_part(results_dir, frer_extractor_path, frer_streams_path):
     df["frer_active"] = 1
     print(f"  FRER total: {len(df)} rows")
     return df
-
-
-def _frer_extract_fallback(rdir, frer_files, streams_path, ext):
-    """Manual FRER extraction when build() doesn't accept glob_pattern."""
-    import json as _json
-    with open(streams_path) as f:
-        streams = _json.load(f)
-
-    all_dfs = []
-    for fpath in frer_files:
-        stem = fpath.stem.replace(".frer", "")
-        try:
-            # .frer.csv -> .sca  (not .frer.sca)
-            sca_path = fpath.parent / (stem + ".sca")
-            info = ext.run_info(stem, sca_path)
-            # Read the .frer.csv log
-            log = pd.read_csv(fpath)
-            if log.empty:
-                continue
-
-            sim_limit = info.get("sim_limit") or 10.0
-            ws = ext.window_starts(0.25, 0.125, sim_limit)
-
-            rows = []
-            for zone_name, zinfo in streams.items():
-                # Build per-zone arrays
-                z = ext.zone_series(log, zinfo["members"], float(zinfo["interval"].rstrip("ms")) / 1000)
-                for w_start in ws:
-                    feats, _hit = ext.window_feats(z, w_start, w_start + 0.25)
-                    feats["zone_name"] = zone_name
-                    feats["window_start"] = round(w_start, 9)
-                    feats["run"] = stem
-                    feats["config"] = info["config"]
-                    feats["seed"] = info["seed"]
-                    feats["attack_type"] = info["attack_type"]
-                    feats["strength"] = info["strength"]
-                    rows.append(feats)
-
-            if rows:
-                df = pd.DataFrame(rows)
-                # Add sibling residuals
-                for feat in ext.FEATURES:
-                    gm = df.groupby("window_start")[feat].transform("median")
-                    df[f"sibling_residual_{feat}"] = df[feat] - gm
-                all_dfs.append(df)
-                print(f"    {stem}: {len(df)} rows")
-
-        except Exception as e:
-            print(f"    ERROR {stem}: {e}")
-
-    return pd.concat(all_dfs, ignore_index=True) if all_dfs else pd.DataFrame()
 
 
 def add_gptp_crosszone_residuals(df):
@@ -292,133 +249,79 @@ def add_gptp_crosszone_residuals(df):
 
 def merge_datasets(gptp_df, frer_df):
     """
-    Join gPTP and FRER features by (run_stem, zone_name, window_start).
+    Join gPTP and FRER rows of the SAME run, zone and window.
 
-    The two datasets come from the same simulation runs, so the join key
-    is the filename stem + zone + window position.
+    Key = full config name (incl. iteration variables, e.g.
+    "Combined_FrerDelay-member=frerC#_swFL,delay=0.25") + repetition + zone + window start.
+    The short config name is NOT unique: Combined_FrerSuppress has 30 runs per repetition.
+    Inner join: FRER windows before the gPTP warm-up (t < 1.0 s) have no gPTP features and
+    are dropped instead of entering the dataset as metadata-less "benign" rows.
     """
-    if gptp_df.empty and frer_df.empty:
-        print("ERROR: both extractions are empty")
-        return pd.DataFrame()
+    if gptp_df.empty or frer_df.empty:
+        sys.exit("ERROR: gPTP or FRER extraction is empty -- a combined row needs both")
 
-    if gptp_df.empty:
-        print("WARNING: no gPTP features; FRER-only dataset")
-        frer_df["gptp_active"] = 0
-        return frer_df
+    g = gptp_df.copy()
+    f = frer_df.copy()
+    g["_k_config"] = g["config"].astype(str)
+    g["_k_rep"] = g["seed"].astype(int)
+    g["_k_zone"] = g["zone"].astype(str)
+    g["_k_win"] = g["t_start"].round(6)
+    rs = f["run"].str.rsplit("-#", n=1, expand=True)
+    f["_k_config"] = rs[0]
+    f["_k_rep"] = rs[1].astype(int)
+    f["_k_zone"] = f["zone_name"].astype(str)
+    f["_k_win"] = f["window_start"].round(6)
+    keys = ["_k_config", "_k_rep", "_k_zone", "_k_win"]
 
-    if frer_df.empty:
-        print("WARNING: no FRER features; gPTP-only dataset")
-        gptp_df["frer_active"] = 0
-        return gptp_df
+    gptp_meta = ["run_id", "config", "seed", "intensity", "intensity_unit", "level", "zone",
+                 "window", "t_start", "run_attack_type", "attack_type", "is_attack", "gptp_active"]
+    gptp_feat = [c for c in g.columns if c in GPTP_FEATURES or c.endswith("_xzresid")]
+    frer_feat = [c for c in f.columns if (c.startswith("frer_") or c.startswith("sibling_residual_"))
+                 and c not in ("frer_label",)]
+    f = f.rename(columns={"attack_type": "frer_attack_type", "strength": "frer_strength",
+                          "label": "_frer_label_id", "target_zone": "frer_target_zone"})
+    frer_keep = frer_feat + ["frer_attack_type", "frer_strength", "frer_label", "target_path",
+                             "frer_target_zone", "_frer_label_id"]
+    for name, d in (("gPTP", g), ("FRER", f)):
+        dup = d.duplicated(keys).sum()
+        if dup:
+            sys.exit(f"ERROR: {dup} duplicate (run, zone, window) keys on the {name} side")
 
-    # Normalize join keys
-    # gPTP uses: run_id = "config-seed", zone (letter code), t_start (window start)
-    # FRER uses: run (filename stem), zone_name (letter code), window_start
+    merged = g[keys + [c for c in gptp_meta + gptp_feat if c in g.columns]].merge(
+        f[keys + [c for c in frer_keep if c in f.columns]], on=keys, how="inner",
+        validate="one_to_one")
+    lost_g = len(g) - len(merged)
+    lost_f = len(f) - len(merged)
+    merged.drop(columns=keys, inplace=True)
 
-    # Build join keys.
-    # gPTP keeps the full iteration name as config (e.g.
-    # "Combined_FrerDelay-member=frerC#_swFL,delay=0.25"), while
-    # frer_extract.run_info() splits on "-" and keeps only [0]
-    # (e.g. "Combined_FrerDelay").  Normalise both sides to the
-    # short prefix so they match.
-    import re as _re
-    def _base_config(c):
-        """Strip iteration-variable suffixes: take everything before
-        the first '-member=' or '-p=' or '-delay=' segment."""
-        return _re.split(r"-(?=member=|p=|delay=)", str(c))[0]
+    # run conditions (decision A3): BER and load of this run
+    merged["ber"] = merged["seed"].map(lambda r: CONDITIONS[min(int(r), len(CONDITIONS) - 1)][0])
+    merged["load_us"] = merged["seed"].map(lambda r: CONDITIONS[min(int(r), len(CONDITIONS) - 1)][1])
 
-    if "run_id" in gptp_df.columns:
-        gptp_df["_join_config"] = gptp_df["config"].map(_base_config)
-        gptp_df["_join_seed"] = gptp_df["seed"].astype(int)
-    if "config" in frer_df.columns:
-        frer_df["_join_config"] = frer_df["config"].map(_base_config)
-        frer_df["_join_seed"] = frer_df["seed"].astype(int)
+    # unified label: gPTP class where gPTP is attacked; "redundancy" only where the FRER
+    # extractor's ground truth marks the window (target zone, attacked copies in the window)
+    merged["attack_label"] = CLASS_IDS["benign"]
+    for cls_name in ("delay", "drift", "starvation"):
+        m = (merged["attack_type"] == cls_name) & (merged["is_attack"] == 1)
+        merged.loc[m, "attack_label"] = CLASS_IDS[cls_name]
+    frer_hit = merged["_frer_label_id"] == CLASS_IDS["redundancy"]
+    both = frer_hit & (merged["attack_label"] != CLASS_IDS["benign"])
+    if both.any():
+        sys.exit(f"ERROR: {both.sum()} windows labelled as gPTP AND FRER attack (configs never combine both)")
+    merged.loc[frer_hit, "attack_label"] = CLASS_IDS["redundancy"]
+    merged.drop(columns=["_frer_label_id"], inplace=True)
 
-    # Normalize zone names
-    gptp_zone_col = "zone" if "zone" in gptp_df.columns else "zone_name"
-    frer_zone_col = "zone_name" if "zone_name" in frer_df.columns else "zone"
-    gptp_df["_join_zone"] = gptp_df[gptp_zone_col]
-    frer_df["_join_zone"] = frer_df[frer_zone_col]
-
-    # Normalize window start
-    gptp_win_col = "t_start" if "t_start" in gptp_df.columns else "window_start"
-    frer_win_col = "window_start" if "window_start" in frer_df.columns else "t_start"
-    gptp_df["_join_win"] = gptp_df[gptp_win_col].round(6)
-    frer_df["_join_win"] = frer_df[frer_win_col].round(6)
-
-    join_keys = ["_join_config", "_join_seed", "_join_zone", "_join_win"]
-
-    # Select columns for each side (avoid duplicates)
-    # gPTP side: metadata + gPTP features + residuals + gptp_active
-    gptp_meta_cols = ["run_id", "config", "seed", "intensity", "intensity_unit",
-                      "level", "zone", "window", "t_start",
-                      "run_attack_type", "attack_type", "is_attack", "gptp_active"]
-    gptp_feat_cols = [c for c in gptp_df.columns
-                      if c in GPTP_FEATURES or c.endswith("_xzresid")]
-    gptp_cols = [c for c in gptp_meta_cols + gptp_feat_cols
-                 if c in gptp_df.columns]
-
-    # FRER side: FRER features + residuals + frer_active + frer-specific metadata
-    frer_feat_cols = [c for c in frer_df.columns
-                      if c.startswith("frer_") or c.startswith("sibling_residual_")]
-    frer_meta_cols = ["frer_active"]
-    # Keep frer attack info for unified labelling
-    frer_attack_cols = []
-    for c in ["attack_type", "strength", "member"]:
-        if c in frer_df.columns:
-            frer_df[f"frer_{c}"] = frer_df[c]
-            frer_attack_cols.append(f"frer_{c}")
-    frer_cols = list(dict.fromkeys(frer_meta_cols + frer_feat_cols + frer_attack_cols))
-
-    # Perform the merge
-    merged = gptp_df[join_keys + gptp_cols].merge(
-        frer_df[join_keys + [c for c in frer_cols if c in frer_df.columns]],
-        on=join_keys,
-        how="outer",
-        suffixes=("", "_frer_dup"),
-    )
-
-    # Drop any duplicate columns created by the merge suffix
-    dup_cols = [c for c in merged.columns if c.endswith("_frer_dup")]
-    if dup_cols:
-        merged.drop(columns=dup_cols, inplace=True)
-
-    # Fill flags
-    merged["gptp_active"] = merged["gptp_active"].fillna(0).astype(int)
-    merged["frer_active"] = merged["frer_active"].fillna(0).astype(int)
-
-    # Clean up join columns
-    merged.drop(columns=[c for c in merged.columns if c.startswith("_join_")],
-                inplace=True)
-
-    # Build unified attack label
-    # Priority: if either protocol is under attack, use that label
-    merged["attack_label"] = CLASS_IDS["benign"]  # default
-    # gPTP attacks
-    if "attack_type" in merged.columns:
-        for cls_name, cls_id in CLASS_IDS.items():
-            if cls_name == "benign" or cls_name == "redundancy":
-                continue
-            mask = (merged["attack_type"] == cls_name) & (merged["is_attack"] == 1)
-            merged.loc[mask, "attack_label"] = cls_id
-    # FRER attacks
-    if "frer_attack_type" in merged.columns:
-        frer_attack = merged["frer_attack_type"].isin(["suppress", "delay"])
-        # Only label the target zone's windows during the attack window
-        # (the FRER extractor already handles per-zone labelling via ground truth)
-        # For now, mark all FRER-attack windows in the target zone
-        merged.loc[frer_attack & (merged["attack_label"] == 0),
-                   "attack_label"] = CLASS_IDS["redundancy"]
-
-    print(f"\nmerged dataset: {len(merged)} rows")
-    print(f"  gPTP+FRER rows: {((merged.gptp_active==1) & (merged.frer_active==1)).sum()}")
-    print(f"  gPTP-only rows: {((merged.gptp_active==1) & (merged.frer_active==0)).sum()}")
-    print(f"  FRER-only rows: {((merged.gptp_active==0) & (merged.frer_active==1)).sum()}")
-    print(f"  attack_label distribution:")
+    print(f"\nmerged dataset: {len(merged)} rows "
+          f"(dropped {lost_g} gPTP-only and {lost_f} FRER-only rows, e.g. FRER windows < 1.0 s)")
+    print("  attack_label distribution:")
     for name, cid in sorted(CLASS_IDS.items(), key=lambda x: x[1]):
-        n = (merged.attack_label == cid).sum()
-        print(f"    {cid} ({name}): {n}")
-
+        print(f"    {cid} ({name}): {(merged.attack_label == cid).sum()}")
+    print("  FRER sub-labels:", merged["frer_label"].value_counts().to_dict())
+    # sanity: attack labels confined to the target zone(s) of each run
+    for run, grp in merged[merged.attack_label != 0].groupby("run_id"):
+        zones = sorted(grp["zone"].unique())
+        if grp["attack_label"].iloc[0] == CLASS_IDS["redundancy"] and len(zones) != 1:
+            sys.exit(f"ERROR: FRER attack labels in {zones} of run {run} (expected one zone)")
     return merged
 
 

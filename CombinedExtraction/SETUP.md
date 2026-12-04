@@ -122,7 +122,8 @@ tracking, and resuming interrupted campaigns.
 cd <omnetpp-root>/samples/fyp
 source env.sh
 
-# Run ALL 330 simulations (19 configs × 5 seeds + FRER iteration combos)
+# Run ALL 322 simulations (16 configs × 7 conditions + 70 FRER suppression + 140 FRER delay)
+# To split between two laptops and run in batches, see RUN_GUIDE.md
 python3 run_combined.py --jobs 4
 
 # Run specific configs only
@@ -154,7 +155,7 @@ source env.sh
 
 Parameters:
 - `-c <config>`: Config name from `combined.ini` (see list below)
-- `-r <seed>`: Repetition number (0–4 for gPTP attacks, varies for FRER attacks)
+- `-r <run>`: Run number (0–6 for gPTP/benign configs = the 7 BER/load conditions; 0–209 / 0–279 for the FRER configs)
 - `-f combined.ini`: The ini file (must be specified)
 - `--result-dir=results`: Where output files go
 
@@ -182,8 +183,10 @@ python3 extract_combined.py --results ./results --out my_dataset.csv
    of other 4 zones) for gPTP features
 3. **FRER extraction** — Scans `Combined_*.frer.csv` files, extracts 22 features
    per window per zone from frame replication/elimination logs
-4. **Merge** — Outer-joins gPTP and FRER on (config, seed, zone, window_start),
-   producing rows with all 80 features populated
+4. **Merge** — Inner-joins gPTP and FRER on (full run name incl. iteration variables,
+   repetition, zone, window_start), producing rows with all 80 features populated.
+   FRER windows before the gPTP warm-up (t < 1.0 s) are dropped. FRER attack labels come
+   from the FRER extractor's ground truth: only the target zone's attacked windows.
 
 ### Output Format
 
@@ -191,7 +194,8 @@ python3 extract_combined.py --results ./results --out my_dataset.csv
 |---|---|
 | `run_id` | Unique run identifier |
 | `config` | Simulation config name (e.g. `Combined_Drift_500`) |
-| `seed` | BER repetition seed (0–4) |
+| `seed` | Repetition = condition index (0–6), see "Run conditions" |
+| `ber`, `load_us` | The run's bit error rate and best-effort load (mean inter-arrival, µs) |
 | `zone` | Zone name (C, FL, FR, RL, RR) |
 | `window` / `t_start` | Window index and start time |
 | `offGM_mean_ns` ... `stale_pdelay_ms` | 18 gPTP features |
@@ -200,48 +204,55 @@ python3 extract_combined.py --results ./results --out my_dataset.csv
 | `sibling_residual_*` | 22 FRER cross-zone residual features |
 | `gptp_active` / `frer_active` | Flags (both = 1 for combined runs) |
 | `attack_label` | Unified label: 0=benign, 1=delay, 2=drift, 3=starvation, 4=redundancy |
+| `frer_label` | FRER sub-label on redundancy windows: suppression / delay (benign elsewhere) |
+| `target_path` | Attacked FRER path on redundancy windows: short / long (none elsewhere) |
 
 ---
 
 ## Simulation Configs
 
-### gPTP Attack Configs (5 seeds each = 80 runs)
+### gPTP Attack Configs (7 conditions each = 112 runs)
 
 | Config | Attack | Target | Strength |
 |---|---|---|---|
 | `Combined_Benign` | None | — | — |
 | `Combined_Drift_100` ... `_2000` | Clock drift | lidarRR | 100–2000 ppm |
 | `Combined_Delay_200ns` ... `_20000ns` | Asymmetric link delay | lidarRR link | 200–20000 ns |
-| `Combined_Starve_250ms` ... `_4000ms` | Sync starvation | swC→swFL link | 250–4000 ms outage |
+| `Combined_Starve_250ms` ... `_4000ms` | Sync starvation (gPTP-only) | swFL ignores Sync/FollowUp from swC (RobustGptp `starveStart/Stop`); the link stays up, FRER untouched | 250–4000 ms |
 
-### FRER Attack Configs (iteration variables, ~250 runs)
+### FRER Attack Configs (iteration variables, 490 runs)
 
 | Config | Attack | Iteration Variables |
 |---|---|---|
-| `Combined_FrerSuppress` | Frame suppression | 10 members × 3 p-values × 5 seeds |
-| `Combined_FrerDelay` | Delay injection | 5 members × 4 delays × 5 seeds |
+| `Combined_FrerSuppress` | Frame suppression | 5 members (one per stream) × p {1.0, 0.01} × 7 conditions = 70 |
+| `Combined_FrerDelay` | Delay injection | the other 5 members × 4 delays × 7 conditions = 140 |
 
-**Total: ~330 runs** (~1–2 min each, ~6–10 hours with `--jobs 4`)
-
----
-
-## BER Variability (Seed Mapping)
-
-Each seed maps to a different Bit Error Rate level, introducing realistic channel
-noise variability across runs:
-
-| Seed | BER Level | Effect |
-|---|---|---|
-| 0 | 1×10⁻¹⁰ | Near-perfect channel |
-| 1 | 1×10⁻⁹ | Very low noise |
-| 2 | 1×10⁻⁸ | Low noise |
-| 3 | 1×10⁻⁷ | Moderate noise |
-| 4 | 5×10⁻⁷ | High noise (automotive-realistic) |
-
-This is configured in `frer/frer.ini` via the `${berIndex}` iteration variable and
-`repeat = 5` in each config.
+**Total: 322 runs.** 10 s each; on a MacBook Air with `--jobs 4` expect roughly 5–10 hours in total (less when split over two laptops)
+(the high-load condition 6 is the slowest). Status tracking lets you stop and resume.
 
 ---
+
+## Run Conditions (BER and load, decision A3)
+
+Each config is repeated over 7 **conditions**; the repetition number selects one. BER and
+best-effort load are separate factors in a "cross" grid (one shared middle point):
+
+| Repetition | BER | Load (mean best-effort inter-arrival) | Varies |
+|---|---|---|---|
+| 0 | 1×10⁻¹⁰ | 150 µs (~43 Mbit/s per flow) | BER |
+| 1 | 1×10⁻⁹ | 150 µs | BER |
+| 2 | 1×10⁻⁸ | 150 µs | BER (middle point) |
+| 3 | 1×10⁻⁷ | 150 µs | BER |
+| 4 | 5×10⁻⁷ | 150 µs | BER |
+| 5 | 1×10⁻⁸ | 300 µs (~21 Mbit/s) | load |
+| 6 | 1×10⁻⁸ | 75 µs (~85 Mbit/s) | load |
+
+Defined once in `CONDITIONS` in `frer/gen_topology.py` (which writes `frer/frer.ini`);
+`extract_combined.py` has the same table to add the `ber` / `load_us` columns.
+
+Every config has its own seed range (`seed-set = ${runnumber} + offset` in `combined.ini` /
+`frer.ini`), so no two runs share random background traffic (no train/test leakage between
+runs that only differ in the attack).
 
 ## Troubleshooting
 

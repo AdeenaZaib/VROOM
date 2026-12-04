@@ -82,15 +82,32 @@ FRER_PIN_ALL_FLOWS = True
 #   B. random best-effort cross traffic on the FRER paths: one DOWNLINK flow per corner zone
 #      (centralCompute -> zone controller) and two UPLINK flows on zone C's two paths
 #      (mirror cameras -> infotainmentHU); 200-1400 B, exponential inter-arrival
-#   C. its mean interval shrinks with the repetition (seed) number: rep 0/1/2 = 300/150/100 us
-#      (~21/43/64 Mbit/s per flow), a run-level load factor shared by all zones
-#   D. random frame loss: a bit error rate on every link, also stepped with the seed:
-#      rep 0/1/2 = BER 1e-10 / 1e-8 / 1e-7 (automotive-Ethernet spec target / poor cable /
-#      stress). A frame hit by a bit error fails its FCS and is dropped by the receiving port,
-#      so benign windows now contain occasional frames that arrive over one path only.
+#   C. LOAD: mean inter-arrival of those best-effort flows (a run-level factor shared by all zones)
+#   D. BER: bit error rate on every link. A frame hit by a bit error fails its FCS and is
+#      dropped by the receiving port, so benign windows contain occasional single-path frames.
+# C and D are SEPARATE factors (decision A3, 4 Dec), laid out as a "cross" grid: the repetition
+# number selects one CONDITION = (BER, load). Conditions 0-4 vary BER at mid load, 5-6 vary
+# load at mid BER, so each effect is measured on its own with one shared middle point.
+# Every run also gets its own random streams (seed-set, see SEED_OFFSET), so runs never share
+# background traffic. Edit CONDITIONS to change the grid; every attack config repeats over it.
 FRER_VARIABILITY = True
-FRER_BER = [1e-10, 1e-8, 1e-7]   # per repetition (seed); repetitions beyond the list reuse the last
-BE_LOAD = "exponential(300us / (1 + ${repetition}))"
+#              BER     load = mean BE inter-arrival (us; 300 ~21, 150 ~43, 75 ~85 Mbit/s per flow)
+CONDITIONS = [(1e-10, 150), (1e-9, 150), (1e-8, 150), (1e-7, 150), (5e-7, 150),
+              (1e-8, 300), (1e-8, 75)]
+N_COND = len(CONDITIONS)
+
+def by_condition(values, unit=""):
+    """?: chain on ${repetition} selecting values[repetition] (last value for any higher index)."""
+    expr = f"{values[-1]}{unit}"
+    for i in range(len(values) - 2, -1, -1):
+        expr = f"(${{repetition}} == {i} ? {values[i]}{unit} : {expr})"
+    return expr
+
+BER_EXPR = by_condition([b for b, _ in CONDITIONS])
+BE_LOAD = f"exponential({by_condition([l for _, l in CONDITIONS], 'us')})"
+# seed-set = ${runnumber} + offset: every config gets its own range, so no two runs in the whole
+# campaign (FRER configs here, Combined_* configs in combined.ini) share random streams.
+SEED_OFFSET = {"Frer_Ring": 0, "Frer_Suppress": 1000, "Frer_Delay": 2000}
 BE_SIZE = "1B * intuniform(200, 1400)"
 BE_FLOWS = [("centralCompute", f"zc{z}", 3000 + i, BE_SIZE, BE_LOAD, f"{z} downlink best-effort")
             for i, z in enumerate(["FL", "FR", "RL", "RR"], start=1)]
@@ -412,12 +429,8 @@ fr.append('**.gptp.typename = "RobustGptp"   # RobustGptp.ned/.cc, needs ./ring 
 if FRER_VARIABILITY:
     fr.append("# benign variability A: random start phase of every app (see FRER_VARIABILITY)")
     fr.append("**.app[*].source.initialProductionOffset = uniform(0us, 1ms)")
-    b = FRER_BER
-    expr = str(b[-1])
-    for i in range(len(b) - 2, -1, -1):
-        expr = f"(${{repetition}} == {i} ? {b[i]} : {expr})"
-    fr.append("# benign variability D: bit error rate on every link, stepped with the seed (see FRER_BER)")
-    fr.append(f"**.channel.ber = {expr}")
+    fr.append("# benign variability D: bit error rate on every link; condition = repetition (see CONDITIONS)")
+    fr.append(f"**.channel.ber = {BER_EXPR}")
 for node in sorted(extra):
     base = len(node_apps.get(node, []))
     fr.append(f"*.{node}.numApps = {base + len(extra[node])}")
@@ -488,18 +501,20 @@ description = "03c attack demo: drop every copy of zone RR's long-path member, {
 
 [Config Frer_Suppress]
 extends = Frer_Ring
-description = "03c attack: drop one member (one ring direction) in one zone, {ATTACK_WINDOW[0]}..{ATTACK_WINDOW[1]}; all 10 members x 3 strengths x 3 seeds"
+description = "03c attack: drop one member (one ring direction) in one zone, {ATTACK_WINDOW[0]}..{ATTACK_WINDOW[1]}; all 10 members x 3 strengths x {N_COND} conditions"
 **.streamRelay.merger.attackEnabled = true
 **.streamRelay.merger.attackMember = ${{member={q(members)}}}
 **.streamRelay.merger.attackProbability = ${{p=1.0, 0.2, 0.01}}
-repeat = 3   # seeds 0/1/2 = load and BER levels (see FRER_VARIABILITY)
+repeat = {N_COND}   # repetition = condition (BER, load), see CONDITIONS in gen_topology.py
+seed-set = ${{runnumber}} + {SEED_OFFSET["Frer_Suppress"]}
 **.streamRelay.merger.attackStart = {ATTACK_WINDOW[0]}
 **.streamRelay.merger.attackStop = {ATTACK_WINDOW[1]}
 
 # ---------------------------------------------------------------- 03c step 8: delay attack
 # Nothing is lost: every copy of the zone's SHORT-path member is held back by $delay, then
 # eliminated as usual. Only arrival skew, cadence and which copy arrives first change.
-# Delays below 1.3 us keep the arrival order (subtle); 2 us reverses it (visible reference).
+# Delays of the SHORT member below 1.3 us keep the arrival order (subtle); 2 us reverses it.
+# Delaying the LONG member never reverses the order: skew just grows (review point 1, 4 Dec).
 # Labels come from the 'delayed' rows of the .frer.csv log (ground truth).
 [Config Frer_Delay_Demo]
 extends = Frer_Ring
@@ -513,12 +528,13 @@ description = "03c attack demo: delay zone RR's short-path copies by 5us, {ATTAC
 
 [Config Frer_Delay]
 extends = Frer_Ring
-description = "03c attack: delay one zone's short-path member by {'/'.join(map(str, DELAY_VALUES_US))} us, {ATTACK_WINDOW[0]}..{ATTACK_WINDOW[1]}; 5 zones x {len(DELAY_VALUES_US)} delays x 3 seeds"
+description = "03c attack: delay one member (short or long path) of one zone by {'/'.join(map(str, DELAY_VALUES_US))} us, {ATTACK_WINDOW[0]}..{ATTACK_WINDOW[1]}; 10 members x {len(DELAY_VALUES_US)} delays x {N_COND} conditions"
 **.streamRelay.merger.attackEnabled = true
 **.streamRelay.merger.attackMode = "delay"
-**.streamRelay.merger.attackMember = ${{member={q([m for m, (z, r) in members.items() if r == "short"])}}}
+**.streamRelay.merger.attackMember = ${{member={q(list(members))}}}
 **.streamRelay.merger.attackDelay = ${{delay={", ".join(map(str, DELAY_VALUES_US))}}}us
-repeat = 3   # seeds 0/1/2 = load and BER levels (see FRER_VARIABILITY)
+repeat = {N_COND}   # repetition = condition (BER, load), see CONDITIONS in gen_topology.py
+seed-set = ${{runnumber}} + {SEED_OFFSET["Frer_Delay"]}
 **.streamRelay.merger.attackStart = {ATTACK_WINDOW[0]}
 **.streamRelay.merger.attackStop = {ATTACK_WINDOW[1]}""")
 open("frer.ini", "w").write("\n".join(fr) + "\n")

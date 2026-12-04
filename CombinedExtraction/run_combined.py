@@ -17,7 +17,7 @@ Usage (from the fyp/ folder):
   python3 run_combined.py --dry-run            # print commands only
   python3 run_combined.py --frer-dir /other/path/to/FRER/topology5
 """
-import argparse, json, os, shutil, subprocess, sys, time
+import argparse, json, os, re, shutil, subprocess, sys, time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
@@ -37,38 +37,21 @@ INET_ROOT = os.environ.get("INET_ROOT",
              _INET_CANDIDATES[0].resolve())))
 
 # ---- combined configs and their seeds ----
-# Config name -> number of repetitions (seeds 0..n-1)
-# Seeds 0..4 correspond to different BER levels via FrerOff_Traffic.
 
-GPTP_ATTACK_CONFIGS = {
-    # Benign
-    "Combined_Benign":        5,
-    # Drift (5 strengths × 5 seeds)
-    "Combined_Drift_100":     5,
-    "Combined_Drift_200":     5,
-    "Combined_Drift_500":     5,
-    "Combined_Drift_1000":    5,
-    "Combined_Drift_2000":    5,
-    # Delay (5 strengths × 5 seeds)
-    "Combined_Delay_200ns":   5,
-    "Combined_Delay_500ns":   5,
-    "Combined_Delay_1000ns":  5,
-    "Combined_Delay_5000ns":  5,
-    "Combined_Delay_20000ns": 5,
-    # Starvation (5 strengths × 5 seeds)
-    "Combined_Starve_250ms":  5,
-    "Combined_Starve_500ms":  5,
-    "Combined_Starve_1000ms": 5,
-    "Combined_Starve_2000ms": 5,
-    "Combined_Starve_4000ms": 5,
-}
-
-# FRER attacks use OMNeT++ iteration variables, so "seeds" are repetitions
-# within each (member, strength) combo. Total runs:
-#   Combined_FrerSuppress: 10 members × 3 p-values × 5 seeds = 150
-#   Combined_FrerDelay:     5 members × 4 delays   × 5 seeds = 100
+# Every config's run count is asked from OMNeT++ (-q numruns), so it always matches
+# combined.ini: 7 runs (= the 7 BER/load conditions) per gPTP/benign config, and the FRER
+# configs' iteration variables x 7 (Combined_FrerSuppress 70, Combined_FrerDelay 140).
+GPTP_ATTACK_CONFIGS = {c: None for c in [
+    "Combined_Benign",
+    "Combined_Drift_100", "Combined_Drift_200", "Combined_Drift_500",
+    "Combined_Drift_1000", "Combined_Drift_2000",
+    "Combined_Delay_200ns", "Combined_Delay_500ns", "Combined_Delay_1000ns",
+    "Combined_Delay_5000ns", "Combined_Delay_20000ns",
+    "Combined_Starve_250ms", "Combined_Starve_500ms", "Combined_Starve_1000ms",
+    "Combined_Starve_2000ms", "Combined_Starve_4000ms",
+]}
 FRER_ATTACK_CONFIGS = {
-    "Combined_FrerSuppress": None,  # seeds managed by iteration vars
+    "Combined_FrerSuppress": None,
     "Combined_FrerDelay":    None,
 }
 
@@ -76,19 +59,34 @@ ALL_CONFIGS = {**GPTP_ATTACK_CONFIGS, **FRER_ATTACK_CONFIGS}
 
 # ---- local executable ----
 def _find_local_exe(run_dir):
-    """Find the compiled executable under out/ (built by opp_makemake + make)."""
-    out = Path(run_dir) / "out"
-    # Try common OMNeT++ build subdirectories
-    for subdir in ("clang-release", "gcc-release", "clang-debug", "gcc-debug"):
-        # Executable name matches the folder name (fyp)
-        candidate = out / subdir / run_dir.name
-        if candidate.exists():
-            return candidate
-    # Fallback: use opp_run_release and hope modules are linked
-    return shutil.which("opp_run_release") or "opp_run_release"
+    """The compiled project executable: ./fyp (SETUP.md, Step 1), else out/<mode>/fyp.
+    Returns (program, extra_args). Falls back to opp_run_release + the project's shared
+    library (-l ./fyp or -l ./ring) if the project was built with --make-so."""
+    run_dir = Path(run_dir)
+    for cand in [run_dir / run_dir.name] + [run_dir / "out" / sub / run_dir.name for sub in
+                                             ("clang-release", "gcc-release", "clang-debug", "gcc-debug")]:
+        if cand.exists() and os.access(cand, os.X_OK) and cand.is_file():
+            return str(cand), []
+    runner = shutil.which("opp_run_release") or "opp_run_release"
+    for lib in (run_dir.name, "ring"):
+        if any((run_dir / f"lib{lib}{ext}").exists() for ext in (".dylib", ".so")):
+            return runner, ["-l", f"./{lib}"]
+    sys.exit(f"No compiled project found in {run_dir}: build it first (SETUP.md, Step 1). "
+             "Without it OMNeT++ cannot find FrerProbeMerger / RobustGptp.")
+
+
+def _ned_path(run_dir, inet):
+    """Project root + frer/ (if it holds NED files) + INET."""
+    parts = ["."]
+    if any(Path(run_dir, "frer").glob("*.ned")):
+        parts.append("frer")
+    parts.append(f"{inet}/src")
+    return ":".join(parts)
 
 # ---- status tracking ----
 STATUS_DIR = "combined_status"
+# a 10 s run at the highest load (condition 6) can take well over 10 min on a laptop
+RUN_TIMEOUT_S = 3600
 
 
 def run_one(config, seed, frer_dir, ini_path, result_dir, dry_run=False):
@@ -108,14 +106,15 @@ def run_one(config, seed, frer_dir, ini_path, result_dir, dry_run=False):
     # Use the locally compiled executable (includes FRER C++ modules) instead of
     # opp_run_release, which doesn't know about FrerProbeMerger / RobustGptp.
     run_dir = ini_path.parent
-    local_exe = _find_local_exe(run_dir)
+    prog, extra = _find_local_exe(run_dir)
     cmd = [
-        str(local_exe), "-u", "Cmdenv",
+        prog, "-u", "Cmdenv",
         "-c", config, "-r", str(seed),
-        "-n", f".:{inet}/src",
-        "-l", f"{inet}/src/INET",
+        "-n", _ned_path(run_dir, inet),
+        "-l", f"{inet}/src/INET", *extra,
+        "--cmdenv-express-mode=true", "--cmdenv-log-level=warn",
         f"--result-dir={result_dir}",
-        str(ini_path),
+        "-f", str(ini_path),
     ]
 
     if dry_run:
@@ -126,7 +125,7 @@ def run_one(config, seed, frer_dir, ini_path, result_dir, dry_run=False):
 
     try:
         r = subprocess.run(cmd, cwd=str(run_dir), capture_output=True,
-                           text=True, timeout=600)
+                           text=True, timeout=RUN_TIMEOUT_S)
         if r.returncode != 0:
             status_file.write_text(json.dumps({
                 "status": "fail", "rc": r.returncode,
@@ -141,18 +140,19 @@ def run_one(config, seed, frer_dir, ini_path, result_dir, dry_run=False):
 
 
 def count_runs_for_config(config, frer_dir, ini_path):
-    """Use opp_run to count how many runs a config has (for FRER iteration vars)."""
+    """Ask OMNeT++ how many runs a config has. It prints 'Number of runs: N' (plus other
+    lines), so parse that line -- int(stdout) would always fail and silently give 0 runs."""
     inet = Path(INET_ROOT).expanduser()
     run_dir = ini_path.parent
-    try:
-        local_exe = _find_local_exe(ini_path.parent)
-        r = subprocess.run(
-            [str(local_exe), "-x", config, "-q", "numruns",
-             "-n", f".:{inet}/src", str(ini_path)],
-            cwd=str(run_dir), capture_output=True, text=True, timeout=30)
-        return int(r.stdout.strip()) if r.returncode == 0 else 0
-    except Exception:
-        return 0
+    prog, extra = _find_local_exe(run_dir)
+    r = subprocess.run(
+        [prog, "-u", "Cmdenv", "-c", config, "-q", "numruns",
+         "-n", _ned_path(run_dir, inet), "-l", f"{inet}/src/INET", *extra, "-f", str(ini_path)],
+        cwd=str(run_dir), capture_output=True, text=True, timeout=60)
+    m = re.search(r"Number of runs:\s*(\d+)", r.stdout)
+    if not m:
+        sys.exit(f"Could not get the run count of {config}:\n{r.stdout[-800:]}\n{r.stderr[-800:]}")
+    return int(m.group(1))
 
 
 def main():
@@ -196,7 +196,7 @@ def main():
             # FRER iteration-variable configs: query opp_run for the count
             n_runs = count_runs_for_config(cfg, a.frer_dir, ini_path)
             if n_runs == 0:
-                print(f"WARNING: 0 runs for '{cfg}' (build NED modules first?)")
+                sys.exit(f"ERROR: 0 runs for '{cfg}' -- check combined.ini")
             for seed in range(n_runs):
                 jobs.append((cfg, seed))
 
