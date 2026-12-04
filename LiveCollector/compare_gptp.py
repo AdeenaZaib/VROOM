@@ -4,12 +4,14 @@ compare_gptp.py -- Task 33 step 4: gPTP features, collector vs offline.
 
 For every <run>.live_gptp_features.csv in --results: run the real extract_features_v2.py
 (load_vectors + compute_features, needs opp_scavetool, i.e. `source setenv`) on the same run's .vec
-and compare the 18 gPTP columns per (zone, window start). Labels are not compared.
+add the residuals with the real extract_combined.add_gptp_crosszone_residuals(), and compare the
+36 gPTP model inputs (18 features + 18 _xzresid) per (zone, window start). Labels are not compared.
 
 Tolerance: relative 1e-9, or absolute 1e-3 for offGM_* (ns, ns/s) and 1e-6 for the rest
 (different summation order; P1 interpolation agrees to ~2e-6 ns).
 
-Usage (in fyp_live/):  python3 compare_gptp.py --results results_live --extractor extract_features_v2.py
+Usage (in fyp_live/):  python3 compare_gptp.py --results results_live --extractor extract_features_v2.py \
+                            --combined extract_combined.py
 """
 import argparse, importlib.util, re, sys
 from pathlib import Path
@@ -21,17 +23,21 @@ COLS = ["offGM_mean_ns", "offGM_std_ns", "offGM_absmax_ns", "offGM_slope_nsps",
         "pdelay_mean_ns", "pdelay_std_ns", "pdelay_p99_ns", "pdelay_max_ns",
         "nrr_mean_ppm", "nrr_std_ppm", "nrr_max_ppm", "gmrr_mean_ppm", "gmrr_std_ppm", "gmrr_max_ppm",
         "n_clock", "n_pdelay", "stale_clock_ms", "stale_pdelay_ms"]
+COLS = COLS + [c + "_xzresid" for c in COLS]          # 18 features + 18 cross-zone residuals
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--results", default="results_live")
     ap.add_argument("--extractor", default="extract_features_v2.py")
+    ap.add_argument("--combined", default="extract_combined.py")
     ap.add_argument("--rtol", type=float, default=1e-9)
     a = ap.parse_args()
 
     spec = importlib.util.spec_from_file_location("efv2", a.extractor)
     ef = importlib.util.module_from_spec(spec); spec.loader.exec_module(ef)
+    spec = importlib.util.spec_from_file_location("extract_combined", a.combined)
+    ec = importlib.util.module_from_spec(spec); spec.loader.exec_module(ec)
 
     rd = Path(a.results)
     runs = sorted(p.name[:-len(".live_gptp_features.csv")] for p in rd.glob("*.live_gptp_features.csv"))
@@ -44,6 +50,7 @@ def main():
         config, seed = run.rsplit("-#", 1)
         meta = {config: dict(attack_type="benign", intensity=0.0, unit="", start=None, end=None, level=0)}
         off = ef.compute_features(ef.load_vectors(str(vec)), config, int(seed), meta)
+        off = ec.add_gptp_crosszone_residuals(off)          # exactly as for the dataset
         live = pd.read_csv(rd / f"{run}.live_gptp_features.csv")
         off["t_start"] = off["t_start"].round(6)
         live["t_start"] = live["window_start"].round(6)

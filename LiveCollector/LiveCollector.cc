@@ -37,7 +37,12 @@
 // pdelay, nrr and gmrr samples. gPTP window k = [gptpStart + k*step, + window) is closed when a
 // master clock sample at or after its end arrives: by then every clock sample inside it has its
 // interpolated master time. Pooled statistics run over the zone's nodes in the zones order, as
-// the offline concatenation does. Empty-window NaNs are forward-filled per zone, then 0. No events are scheduled and no random numbers are used, so the
+// the offline concatenation does. Empty-window NaNs are forward-filled per zone, then 0.
+//
+// Step 5 (Task 34): the 18 cross-zone residuals <f>_xzresid = f - (5*mean_5zones(f) - f)/4
+// (= f minus the mean of the other 4 zones), exactly as extract_combined.add_gptp_crosszone_
+// residuals, after the fill. All zones are computed in this one module at the same window close,
+// so no exchange between modules is needed. No events are scheduled and no random numbers are used, so the
 // collector cannot change the simulation.
 //
 #include <algorithm>
@@ -242,6 +247,8 @@ class LiveCollector : public cSimpleModule, public cListener
             featGptp << "zone,window_start,window_end";
             for (const char *c : GPTP_COLUMNS)
                 featGptp << ',' << c;
+            for (const char *c : GPTP_COLUMNS)
+                featGptp << ',' << c << "_xzresid";
             featGptp << '\n';
             featFrer.open(runFileBase() + ".live_frer_features.csv", std::ios::out | std::ios::trunc);
             if (!featFrer.is_open())
@@ -569,11 +576,24 @@ class LiveCollector : public cSimpleModule, public cListener
     void closeGptpWindow(long k)
     {
         double lo = gptpStart + k * step, hi = lo + window;
-        for (auto& gz : gZones) {
-            std::vector<double> f = gptpWindowFeatures(gz, lo, hi);
+        std::vector<std::vector<double>> fz;
+        for (auto& gz : gZones)
+            fz.push_back(gptpWindowFeatures(gz, lo, hi));
+        // residuals: mean over all zones (zones order, as the pandas group), then f - (n*mean - f)/(n-1)
+        size_t nz = fz.size(), nf = fz.empty() ? 0 : fz[0].size();
+        std::vector<double> zoneMean(nf, 0.0);
+        for (size_t j = 0; j < nf; j++) {
+            double sum = 0;
+            for (size_t z = 0; z < nz; z++) sum += fz[z][j];
+            zoneMean[j] = sum / nz;
+        }
+        for (size_t z = 0; z < nz; z++) {
+            std::vector<double> f = fz[z];
+            for (size_t j = 0; j < nf; j++)
+                f.push_back(fz[z][j] - ((double)nz * zoneMean[j] - fz[z][j]) / (nz - 1));
             if (featGptp.is_open()) {
                 char buf[40];
-                featGptp << gz.name << ',' << lo << ',' << hi;
+                featGptp << gZones[z].name << ',' << lo << ',' << hi;
                 for (double v : f) { snprintf(buf, sizeof(buf), "%.17g", v); featGptp << ',' << buf; }
                 featGptp << '\n';
                 gptpRows++;
