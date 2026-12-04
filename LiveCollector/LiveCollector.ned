@@ -34,6 +34,9 @@ simple LiveCollector
         double madScale = default(1.4826);
         double ewmaLambda = default(0.2);
         int sumN = default(8);
+        // ---- gPTP (FEATURE_MAP section 4) ----
+        double gptpStart @unit(s) = default(1s);        // first gPTP window start (WARMUP)
+        // features: <resultdir>/<run>.live_gptp_features.csv
         // features: <resultdir>/<run>.live_frer_features.csv
         bool writeFeatures = default(true);
 }

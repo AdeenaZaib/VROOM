@@ -30,7 +30,14 @@
 // Step 3: D5/D8 as zone_norm.py (FEATURE_MAP section 5b): per zone a frozen calibration from the
 // run's own windows starting at calibStart .. scoreStart - window (median, max(1.4826*MAD, floor)),
 // then from scoreStart on frer_skew_dev, frer_skew_ewma (decays on windows without skew) and
-// frer_skew_sum8. All three are 0 before scoreStart. No events are scheduled and no random numbers are used, so the
+// frer_skew_sum8. All three are 0 before scoreStart.
+//
+// Step 4: the 18 gPTP features per zone and window, as extract_features_v2.compute_features
+// (FEATURE_MAP section 4). Per node it keeps the recent clock offsets (master interpolated, P1),
+// pdelay, nrr and gmrr samples. gPTP window k = [gptpStart + k*step, + window) is closed when a
+// master clock sample at or after its end arrives: by then every clock sample inside it has its
+// interpolated master time. Pooled statistics run over the zone's nodes in the zones order, as
+// the offline concatenation does. Empty-window NaNs are forward-filled per zone, then 0. No events are scheduled and no random numbers are used, so the
 // collector cannot change the simulation.
 //
 #include <algorithm>
@@ -58,13 +65,39 @@ static const char *FRER_COLUMNS[] = {
     "n_long", "seqdev_long", "cad_long_mean", "cad_long_std", "cad_long_max",
     "single_count", "single_frac", "long_first_frac", "n_accepted", "dup_ratio", "ooo_count",
     "skew_mean", "skew_std", "skew_max", "skew_min", "flag_timeout", "flag_dup_ooo"};
+// CSV column order of extract_features_v2.py (the 18 gPTP features)
+static const char *GPTP_COLUMNS[] = {
+    "offGM_mean_ns", "offGM_std_ns", "offGM_absmax_ns", "offGM_slope_nsps",
+    "pdelay_mean_ns", "pdelay_std_ns", "pdelay_p99_ns", "pdelay_max_ns",
+    "nrr_mean_ppm", "nrr_std_ppm", "nrr_max_ppm", "gmrr_mean_ppm", "gmrr_std_ppm", "gmrr_max_ppm",
+    "n_clock", "n_pdelay", "stale_clock_ms", "stale_pdelay_ms"};
+static const int GPTP_FILLED = 14;             // the first 14 are forward-filled (offGM_/pdelay_/nrr_/gmrr_)
 static const double FRER_TIMEOUT = 1e-3;       // frer_extract.TIMEOUT
 static const double FRER_TIMEOUT_GAP = 2e-3;   // frer_extract.TIMEOUT_GAP
 
 class LiveCollector : public cSimpleModule, public cListener
 {
   protected:
-    struct Source { std::string node, zone; };
+    struct Source { std::string node, zone; int idx = -1; };   // idx: gNodes index (-1: master)
+
+    // ---- gPTP state (step 4) ----
+    struct Sample { double t, v; };
+    struct NodeSeries {
+        std::deque<Sample> off, pdelay, nrr, gmrr;    // off: ns vs interpolated master; pdelay ns; ppm
+        bool hasClock = false, hasPdelay = false;     // node has the series at all (offline: in dict)
+    };
+    struct GptpZone {
+        std::string name;
+        std::vector<int> nodes;                       // gNodes indices, zones-parameter order
+        double lastValid[14];                         // forward fill of offGM_/pdelay_/nrr_/gmrr_
+        bool hasValid[14] = {false};
+    };
+    std::vector<NodeSeries> gNodes;
+    std::vector<GptpZone> gZones;
+    double gptpStart = 1.0;
+    long gptpNextWindow = 0;
+    long gptpRows = 0;
+    double endTime = -1;
 
     cModule *network = nullptr;
     std::map<const cComponent *, Source> clocks;   // zone nodes' clock modules (+ masterClock)
@@ -82,7 +115,7 @@ class LiveCollector : public cSimpleModule, public cListener
     double prevMasterT = 0, prevMasterV = 0;   // last master sample received
     const cComponent *masterClockModule = nullptr;
 
-    std::ofstream rawGptp, rawFrer, featFrer;
+    std::ofstream rawGptp, rawFrer, featFrer, featGptp;
 
     // ---- FRER state (step 2) ----
     enum { SHORT = 0, LONG = 1 };
@@ -134,6 +167,8 @@ class LiveCollector : public cSimpleModule, public cListener
             if (colon == std::string::npos)
                 throw cRuntimeError("bad zones entry '%s'", zoneSpec.c_str());
             std::string zone = zoneSpec.substr(0, colon);
+            gZones.emplace_back();
+            gZones.back().name = zone;
             std::stringstream ns(zoneSpec.substr(colon + 1));
             std::string node;
             while (std::getline(ns, node, ',')) {
@@ -144,8 +179,11 @@ class LiveCollector : public cSimpleModule, public cListener
                 cModule *gptp = n->getSubmodule("gptp");
                 if (!clock || !gptp)
                     throw cRuntimeError("node '%s' has no clock or gptp submodule", node.c_str());
-                clocks[clock] = {node, zone};
-                gptps[gptp] = {node, zone};
+                int idx = gNodes.size();
+                gNodes.emplace_back();
+                gZones.back().nodes.push_back(idx);
+                clocks[clock] = {node, zone, idx};
+                gptps[gptp] = {node, zone, idx};
             }
         }
         std::string masterNode = par("masterClockNode").stdstringValue();
@@ -154,7 +192,7 @@ class LiveCollector : public cSimpleModule, public cListener
         if (!mc)
             throw cRuntimeError("master clock '%s.clock' not found", masterNode.c_str());
         masterClock = check_and_cast<inet::IClock *>(mc);
-        clocks[mc] = {masterNode, "-"};
+        clocks[mc] = {masterNode, "-", -1};
         masterClockModule = mc;
 
         for (simsignal_t s : {timeChangedSignal, pdelaySignal, nrrSignal, gmrrSignal, frerCopySignal, frerTruthSignal}) {
@@ -193,10 +231,18 @@ class LiveCollector : public cSimpleModule, public cListener
                 memberMap[member] = {zoneIndex[zone], path == "short" ? SHORT : LONG};
             }
         }
+        gptpStart = par("gptpStart").doubleValue();
         frerTimer = new cMessage("frerWindowClose");
         scheduleAt(SimTime(window + frerGrace), frerTimer);       // window 0 = [0, window)
 
         if (par("writeFeatures").boolValue()) {
+            featGptp.open(runFileBase() + ".live_gptp_features.csv", std::ios::out | std::ios::trunc);
+            if (!featGptp.is_open())
+                throw cRuntimeError("cannot open the gPTP feature file");
+            featGptp << "zone,window_start,window_end";
+            for (const char *c : GPTP_COLUMNS)
+                featGptp << ',' << c;
+            featGptp << '\n';
             featFrer.open(runFileBase() + ".live_frer_features.csv", std::ios::out | std::ios::trunc);
             if (!featFrer.is_open())
                 throw cRuntimeError("cannot open the FRER feature file");
@@ -232,6 +278,9 @@ class LiveCollector : public cSimpleModule, public cListener
         return dir + "/" + var("configname") + "-" + var("iterationvarsf") + "#" + var("repetition");
     }
 
+    // the double Python gets from the recorded decimal (same as strtod / float(str))
+    static double toD(const SimTime& t) { return std::strtod(t.str().c_str(), nullptr); }
+
     // np.interp(t, xp, fp) with xp/fp = master samples, for the case prev.t <= t < cur.t
     // (or t before the first master sample -> fp[0]; after the last one -> fp[-1])
     static double interp(double t, double t0, double v0, double t1, double v1)
@@ -240,9 +289,12 @@ class LiveCollector : public cSimpleModule, public cListener
         return slope * (t - t0) + v0;
     }
 
-    // a clock sample is complete: master time known -> (later: feed the features) + raw row
+    // a clock sample is complete: master time known -> offset sample + raw row
     void clockSampleReady(const PendingClock& p, double masterInterp)
     {
+        NodeSeries& ns = gNodes[p.src->idx];
+        ns.off.push_back({toD(p.t), (toD(p.value) - masterInterp) * 1e9});
+        ns.hasClock = true;
         if (rawGptp.is_open()) {
             char buf[40];
             snprintf(buf, sizeof(buf), "%.17g", masterInterp);
@@ -254,9 +306,9 @@ class LiveCollector : public cSimpleModule, public cListener
     // a master sample at (tm, vm) arrived: resolve every held sample with t < tm
     void masterSample(double tm, double vm)
     {
-        while (!pendingClock.empty() && pendingClock.front().t.dbl() < tm) {
+        while (!pendingClock.empty() && toD(pendingClock.front().t) < tm) {
             const PendingClock& p = pendingClock.front();
-            double t = p.t.dbl();
+            double t = toD(p.t);
             double m = haveMaster ? interp(t, prevMasterT, prevMasterV, tm, vm) : vm;   // before 1st -> fp[0]
             clockSampleReady(p, m);
             pendingClock.pop_front();
@@ -264,13 +316,16 @@ class LiveCollector : public cSimpleModule, public cListener
         haveMaster = true;
         prevMasterT = tm;
         prevMasterV = vm;
+        // every clock sample before tm is resolved -> close the gPTP windows that end by tm
+        while (gptpStart + gptpNextWindow * step + window <= tm)
+            closeGptpWindow(gptpNextWindow++);
     }
 
     // end of run: samples after the last master sample get its value (np.interp: fp[-1])
     void flushPendingClock()
     {
         for (const auto& p : pendingClock)
-            clockSampleReady(p, haveMaster ? prevMasterV : p.masterLive.dbl());
+            clockSampleReady(p, haveMaster ? prevMasterV : toD(p.masterLive));
         pendingClock.clear();
     }
 
@@ -406,6 +461,130 @@ class LiveCollector : public cSimpleModule, public cListener
         return f;
     }
 
+    // np.percentile(x, q) with the default "linear" method (numpy's _lerp)
+    static double percentile(std::vector<double> x, double q)
+    {
+        std::sort(x.begin(), x.end());
+        double vi = q / 100.0 * (x.size() - 1);
+        size_t lo = (size_t)std::floor(vi);
+        size_t hi = std::min(lo + 1, x.size() - 1);
+        double g = vi - lo, a = x[lo], b = x[hi], d = b - a;
+        return g >= 0.5 ? b - d * (1 - g) : a + d * g;
+    }
+
+    // extract_features_v2.safe_slope: least squares slope of v over t, NaN if < 3 points
+    static double safeSlope(const std::vector<double>& t, const std::vector<double>& v)
+    {
+        if (t.size() < 3) return NAN;
+        double tm = mean(t), den = 0, num = 0;
+        for (size_t i = 0; i < t.size(); i++) { double tc = t[i] - tm; den += tc * tc; num += tc * v[i]; }
+        if (den <= 1e-18) return NAN;
+        return num / den;
+    }
+
+    // largest gap inside [lo, hi) for one node's series, edges included (extract_features_v2.max_gap_ms)
+    static double maxGapMs(const std::deque<Sample>& s, double lo, double hi)
+    {
+        double prev = lo, gap = 0;
+        for (const auto& x : s) {
+            if (x.t < lo) continue;
+            if (x.t >= hi) break;
+            gap = std::max(gap, x.t - prev);
+            prev = x.t;
+        }
+        return std::max(gap, hi - prev) * 1000;
+    }
+
+    // the 18 gPTP features of one zone and window (extract_features_v2.compute_features)
+    std::vector<double> gptpWindowFeatures(GptpZone& gz, double lo, double hi)
+    {
+        auto pooled = [&](std::deque<Sample> NodeSeries::*series) {
+            std::vector<double> out;
+            for (int n : gz.nodes)
+                for (const auto& x : gNodes[n].*series) {
+                    if (x.t < lo) continue;
+                    if (x.t >= hi) break;
+                    out.push_back(x.v);
+                }
+            return out;
+        };
+        std::vector<double> f;
+        // offsets
+        std::vector<double> o = pooled(&NodeSeries::off);
+        double amax = 0;
+        for (double v : o) amax = std::max(amax, std::fabs(v));
+        f.push_back(o.empty() ? NAN : mean(o));
+        f.push_back(o.size() > 1 ? stdev(o) : NAN);
+        f.push_back(o.empty() ? NAN : amax);
+        std::vector<double> slopes;
+        for (int n : gz.nodes) {
+            std::vector<double> t, v;
+            for (const auto& x : gNodes[n].off) {
+                if (x.t < lo) continue;
+                if (x.t >= hi) break;
+                t.push_back(x.t); v.push_back(x.v);
+            }
+            if (t.size() >= 3) {
+                double sl = safeSlope(t, v);
+                if (std::isfinite(sl)) slopes.push_back(sl);
+            }
+        }
+        f.push_back(slopes.empty() ? NAN : mean(slopes));
+        // pdelay
+        std::vector<double> p = pooled(&NodeSeries::pdelay);
+        double pmax = p.empty() ? NAN : *std::max_element(p.begin(), p.end());
+        f.push_back(p.empty() ? NAN : mean(p));
+        f.push_back(p.empty() ? NAN : p.size() > 1 ? stdev(p) : 0.0);
+        f.push_back(p.empty() ? NAN : percentile(p, 99));
+        f.push_back(pmax);
+        // rate ratios (stats3: mean, std or 0 for one sample, max)
+        for (auto series : {&NodeSeries::nrr, &NodeSeries::gmrr}) {
+            std::vector<double> r = pooled(series);
+            f.push_back(r.empty() ? NAN : mean(r));
+            f.push_back(r.empty() ? NAN : r.size() > 1 ? stdev(r) : 0.0);
+            f.push_back(r.empty() ? NAN : *std::max_element(r.begin(), r.end()));
+        }
+        // counts
+        f.push_back(o.size());
+        f.push_back(p.size());
+        // largest update gaps: max over the zone's nodes that have the series at all
+        double sc = NAN, sp = NAN;
+        for (int n : gz.nodes) {
+            if (gNodes[n].hasClock) { double g = maxGapMs(gNodes[n].off, lo, hi); sc = std::isnan(sc) ? g : std::max(sc, g); }
+            if (gNodes[n].hasPdelay) { double g = maxGapMs(gNodes[n].pdelay, lo, hi); sp = std::isnan(sp) ? g : std::max(sp, g); }
+        }
+        if (std::isnan(sc) || std::isnan(sp))
+            EV_WARN << "LiveCollector: zone " << gz.name << " has no clock or pdelay series (offline fills the run max)" << EV_ENDL;
+        f.push_back(sc);
+        f.push_back(sp);
+        // forward fill (offline: groupby(zone).ffill().fillna(0) on the first 14 columns)
+        for (int i = 0; i < GPTP_FILLED; i++) {
+            if (std::isnan(f[i]))
+                f[i] = gz.hasValid[i] ? gz.lastValid[i] : 0.0;
+            else { gz.lastValid[i] = f[i]; gz.hasValid[i] = true; }
+        }
+        return f;
+    }
+
+    void closeGptpWindow(long k)
+    {
+        double lo = gptpStart + k * step, hi = lo + window;
+        for (auto& gz : gZones) {
+            std::vector<double> f = gptpWindowFeatures(gz, lo, hi);
+            if (featGptp.is_open()) {
+                char buf[40];
+                featGptp << gz.name << ',' << lo << ',' << hi;
+                for (double v : f) { snprintf(buf, sizeof(buf), "%.17g", v); featGptp << ',' << buf; }
+                featGptp << '\n';
+                gptpRows++;
+            }
+        }
+        double next = gptpStart + (k + 1) * step;   // drop what the next window doesn't need
+        for (auto& ns : gNodes)
+            for (auto series : {&ns.off, &ns.pdelay, &ns.nrr, &ns.gmrr})
+                while (!series->empty() && series->front().t < next) series->pop_front();
+    }
+
     // numpy median (mean of the two middle values for an even count)
     static double median(std::vector<double> x)
     {
@@ -504,7 +683,7 @@ class LiveCollector : public cSimpleModule, public cListener
             if (source == masterClockModule) {
                 if (rawGptp.is_open())
                     rawGptp << simTime().str() << ",masterClock,-,timeChanged," << value.str() << ",,\n";
-                masterSample(simTime().dbl(), value.dbl());
+                masterSample(toD(simTime()), toD(value));
                 return;
             }
             nClock++;
@@ -514,6 +693,8 @@ class LiveCollector : public cSimpleModule, public cListener
             auto it = gptps.find(source);
             if (it == gptps.end()) { nIgnored++; return; }    // masterClock's gptp
             nPdelay++;
+            gNodes[it->second.idx].pdelay.push_back({toD(simTime()), toD(value) * 1e9});
+            gNodes[it->second.idx].hasPdelay = true;
             if (rawGptp.is_open())
                 rawGptp << simTime().str() << ',' << it->second.node << ',' << it->second.zone
                         << ",pdelay," << value.str() << ",\n";
@@ -528,6 +709,8 @@ class LiveCollector : public cSimpleModule, public cListener
         auto it = gptps.find(source);
         if (it == gptps.end()) { nIgnored++; return; }
         (id == nrrSignal ? nNrr : nGmrr)++;
+        auto& series = id == nrrSignal ? gNodes[it->second.idx].nrr : gNodes[it->second.idx].gmrr;
+        series.push_back({toD(simTime()), std::fabs(value - 1) * 1e6});
         if (rawGptp.is_open()) {
             char buf[32];
             snprintf(buf, sizeof(buf), "%.17g", value);
@@ -559,9 +742,11 @@ class LiveCollector : public cSimpleModule, public cListener
         while (frerNextWindow * step + window <= end + 1e-9)
             closeFrerWindow(frerNextWindow++);
         featFrer.flush();
+        endTime = simTime().dbl();
         EV_INFO << "LiveCollector: clock " << nClock << ", pdelay " << nPdelay << ", nrr " << nNrr
                 << ", gmrr " << nGmrr << ", frerCopy " << nCopy << ", frerTruth " << nTruth
-                << ", ignored " << nIgnored << ", FRER feature rows " << frerRows << EV_ENDL;
+                << ", ignored " << nIgnored << ", FRER feature rows " << frerRows
+                << ", gPTP feature rows so far " << gptpRows << EV_ENDL;
         rawGptp.flush();
         rawFrer.flush();          // pending clock samples are flushed in the destructor
     }
@@ -570,6 +755,10 @@ class LiveCollector : public cSimpleModule, public cListener
     {
         cancelAndDelete(frerTimer);
         flushPendingClock();      // after every finish(): the clocks emit once more in theirs
+        // gPTP windows that end by the end of the run and were not closed by a master sample
+        while (endTime >= 0 && gptpStart + gptpNextWindow * step + window <= endTime + 1e-9)
+            closeGptpWindow(gptpNextWindow++);
+        featGptp.flush();
         if (network)
             for (simsignal_t s : subscribed)
                 if (network->isSubscribed(s, this))
