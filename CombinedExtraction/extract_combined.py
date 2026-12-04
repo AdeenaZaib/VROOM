@@ -90,6 +90,11 @@ def _build_combined_meta():
         meta[f"Combined_Starve_{ms}ms"] = dict(
             attack_type="starvation", intensity=float(ms), unit="ms_outage",
             start=STARVE_START, end=STARVE_START + ms / 1000, level=i)
+    # FRER attacks: gPTP is benign during these
+    meta["Combined_FrerSuppress"] = dict(
+        attack_type="benign", intensity=0.0, unit="", start=None, end=None, level=0)
+    meta["Combined_FrerDelay"] = dict(
+        attack_type="benign", intensity=0.0, unit="", start=None, end=None, level=0)
     return meta
 
 
@@ -136,7 +141,7 @@ def extract_gptp_part(results_dir, gptp_extractor_path, meta):
 
     print(f"  found {len(vec_files)} .vec files for gPTP extraction")
 
-    all_rows = []
+    all_dfs = []
     for vec in vec_files:
         stem = vec.stem  # e.g. "Combined_Drift_2000-#1"
         # Parse config and seed from stem
@@ -144,28 +149,43 @@ def extract_gptp_part(results_dir, gptp_extractor_path, meta):
         config = parts[0]
         seed = int(parts[1]) if len(parts) > 1 else 0
 
+        # Exact match first; then prefix match for FRER iteration-variable configs
+        # e.g. "Combined_FrerDelay-member=frerC#_swFL,delay=0.25" -> "Combined_FrerDelay"
+        meta_key = config
         if config not in combined_meta:
+            meta_key = next((k for k in combined_meta if config.startswith(k + "-")), None)
+        if meta_key is None:
             print(f"    skip {stem}: unknown config (not in SWEEP_META)")
             continue
 
-        m = combined_meta[config]
+        # For gPTP extraction, use the base config name (without iteration vars)
+        # so compute_features can find the right metadata entry
+        effective_config = meta_key
+        if effective_config not in combined_meta:
+            print(f"    skip {stem}: unknown config (not in SWEEP_META)")
+            continue
+
+        # Ensure combined_meta has this key for compute_features lookup
+        if config not in combined_meta:
+            combined_meta[config] = combined_meta[meta_key]
+
         try:
             # Use the extractor's core functions
             df_raw = ext.load_vectors(str(vec))
             if df_raw is None or df_raw.empty:
                 print(f"    skip {stem}: no vectors")
                 continue
-            rows = ext.compute_features(df_raw, config, seed, combined_meta)
-            if rows:
-                all_rows.extend(rows)
-                print(f"    {stem}: {len(rows)} rows")
+            result_df = ext.compute_features(df_raw, config, seed, combined_meta)
+            if not result_df.empty:
+                all_dfs.append(result_df)
+                print(f"    {stem}: {len(result_df)} rows")
         except Exception as e:
             print(f"    ERROR {stem}: {e}")
 
-    if not all_rows:
+    if not all_dfs:
         return pd.DataFrame()
 
-    df = pd.DataFrame(all_rows)
+    df = pd.concat(all_dfs, ignore_index=True)
     df["gptp_active"] = 1
 
     # Restore original module state
@@ -191,15 +211,12 @@ def extract_frer_part(results_dir, frer_extractor_path, frer_streams_path):
 
     print(f"  found {len(frer_files)} .frer.csv files for FRER extraction")
 
-    # frer_extract.build() reads all .frer.csv files in a directory.
-    # We call it with our results dir.
+    # frer_extract.build(results, window, stride, default_limit)
+    # reads all *.frer.csv under `results`.  We call it directly.
     try:
-        df = ext.build(str(rdir), str(frer_streams_path),
-                       window=0.25, stride=0.125,
-                       glob_pattern="Combined_*.frer.csv")
-    except TypeError:
-        # Older version of build() may not accept glob_pattern.
-        # Fall back to building manually.
+        df = ext.build(str(rdir), 0.25, 0.125, 10.0)
+    except Exception as e:
+        print(f"  build() failed ({e}), using fallback extractor")
         df = _frer_extract_fallback(rdir, frer_files, frer_streams_path, ext)
 
     if df is None or df.empty:
@@ -220,7 +237,9 @@ def _frer_extract_fallback(rdir, frer_files, streams_path, ext):
     for fpath in frer_files:
         stem = fpath.stem.replace(".frer", "")
         try:
-            info = ext.run_info(stem, fpath.with_suffix(".sca"))
+            # .frer.csv -> .sca  (not .frer.sca)
+            sca_path = fpath.parent / (stem + ".sca")
+            info = ext.run_info(stem, sca_path)
             # Read the .frer.csv log
             log = pd.read_csv(fpath)
             if log.empty:
@@ -234,8 +253,7 @@ def _frer_extract_fallback(rdir, frer_files, streams_path, ext):
                 # Build per-zone arrays
                 z = ext.zone_series(log, zinfo["members"], float(zinfo["interval"].rstrip("ms")) / 1000)
                 for w_start in ws:
-                    feats = ext.window_feats(z, w_start, 0.25,
-                                             float(zinfo["interval"].rstrip("ms")) / 1000)
+                    feats, _hit = ext.window_feats(z, w_start, w_start + 0.25)
                     feats["zone_name"] = zone_name
                     feats["window_start"] = round(w_start, 9)
                     feats["run"] = stem
@@ -297,13 +315,23 @@ def merge_datasets(gptp_df, frer_df):
     # gPTP uses: run_id = "config-seed", zone (letter code), t_start (window start)
     # FRER uses: run (filename stem), zone_name (letter code), window_start
 
-    # Build a run_stem for joining: config + "#" + seed
+    # Build join keys.
+    # gPTP keeps the full iteration name as config (e.g.
+    # "Combined_FrerDelay-member=frerC#_swFL,delay=0.25"), while
+    # frer_extract.run_info() splits on "-" and keeps only [0]
+    # (e.g. "Combined_FrerDelay").  Normalise both sides to the
+    # short prefix so they match.
+    import re as _re
+    def _base_config(c):
+        """Strip iteration-variable suffixes: take everything before
+        the first '-member=' or '-p=' or '-delay=' segment."""
+        return _re.split(r"-(?=member=|p=|delay=)", str(c))[0]
+
     if "run_id" in gptp_df.columns:
-        # run_id is "config-seed" -> we need config + seed
-        gptp_df["_join_config"] = gptp_df["config"]
+        gptp_df["_join_config"] = gptp_df["config"].map(_base_config)
         gptp_df["_join_seed"] = gptp_df["seed"].astype(int)
     if "config" in frer_df.columns:
-        frer_df["_join_config"] = frer_df["config"]
+        frer_df["_join_config"] = frer_df["config"].map(_base_config)
         frer_df["_join_seed"] = frer_df["seed"].astype(int)
 
     # Normalize zone names
@@ -340,7 +368,7 @@ def merge_datasets(gptp_df, frer_df):
         if c in frer_df.columns:
             frer_df[f"frer_{c}"] = frer_df[c]
             frer_attack_cols.append(f"frer_{c}")
-    frer_cols = frer_meta_cols + frer_feat_cols + frer_attack_cols
+    frer_cols = list(dict.fromkeys(frer_meta_cols + frer_feat_cols + frer_attack_cols))
 
     # Perform the merge
     merged = gptp_df[join_keys + gptp_cols].merge(
@@ -349,6 +377,11 @@ def merge_datasets(gptp_df, frer_df):
         how="outer",
         suffixes=("", "_frer_dup"),
     )
+
+    # Drop any duplicate columns created by the merge suffix
+    dup_cols = [c for c in merged.columns if c.endswith("_frer_dup")]
+    if dup_cols:
+        merged.drop(columns=dup_cols, inplace=True)
 
     # Fill flags
     merged["gptp_active"] = merged["gptp_active"].fillna(0).astype(int)
@@ -432,10 +465,12 @@ def main():
     gptp_ext_path = _find("extract_features_v2.py", a.gptp_dir,
                           [(HERE / "..").resolve()])
     frer_ext_path = _find("frer_extract.py", a.frer_dir,
-                          [(HERE / "..").resolve(),
+                          [(HERE / "frer").resolve(),
+                           (HERE / "..").resolve(),
                            (HERE / "../../../FRER/topology5").resolve()])
     frer_streams  = _find("frer_streams.json", a.frer_dir,
-                          [(HERE / "..").resolve(),
+                          [(HERE / "frer").resolve(),
+                           (HERE / "..").resolve(),
                            (HERE / "../../../FRER/topology5").resolve()])
 
     meta = _build_combined_meta()
