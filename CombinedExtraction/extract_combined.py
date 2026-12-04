@@ -20,13 +20,13 @@ Pipeline:
   4. Join by (run_stem, zone_name, window_start)
   5. Write combined_features.csv
 
-Usage (from the combined/ folder, after running simulations):
-  python3 extract_combined.py
+Usage (after running simulations):
+  python3 extract_combined.py --results ./results
   python3 extract_combined.py --results ./results --out combined_features.csv
-  python3 extract_combined.py --gptp-dir ../  --frer-dir ../../../FRER/topology5
 
-NOTE: This script imports the existing extractors from their respective
-folders. Adjust --gptp-dir and --frer-dir if the folder layout differs.
+Auto-detects extract_features_v2.py, frer_extract.py, and frer_streams.json
+in the same folder first, then searches parent directories.  Override with:
+  python3 extract_combined.py --gptp-dir /path/to/gptp --frer-dir /path/to/frer
 """
 import argparse, importlib.util, os, sys
 from pathlib import Path
@@ -396,12 +396,12 @@ def main():
                     help="results directory (default: combined/results)")
     ap.add_argument("--out", default=str(HERE / "combined_features.csv"),
                     help="output CSV path")
-    ap.add_argument("--gptp-dir", type=Path,
-                    default=(HERE / "..").resolve(),
-                    help="GPTP/topology5 directory (for extract_features_v2.py)")
-    ap.add_argument("--frer-dir", type=Path,
-                    default=(HERE / "../../../FRER/topology5").resolve(),
-                    help="FRER/topology5 directory (for frer_extract.py)")
+    ap.add_argument("--gptp-dir", type=Path, default=None,
+                    help="directory containing extract_features_v2.py "
+                         "(default: auto-detect same folder or ../)")
+    ap.add_argument("--frer-dir", type=Path, default=None,
+                    help="directory containing frer_extract.py and frer_streams.json "
+                         "(default: auto-detect same folder or ../../../FRER/topology5)")
     ap.add_argument("--jobs", "-j", type=int, default=4)
     a = ap.parse_args()
 
@@ -409,17 +409,34 @@ def main():
     if not results.exists():
         sys.exit(f"results directory not found: {results}")
 
-    # Locate the extractors
-    gptp_ext_path = a.gptp_dir / "extract_features_v2.py"
-    frer_ext_path = a.frer_dir / "frer_extract.py"
-    frer_streams  = a.frer_dir / "frer_streams.json"
+    # Locate the extractors — auto-detect: check same folder first, then
+    # fall back to the subfolder layout (GPTP/topology5/combined/).
+    def _find(filename, explicit_dir, fallback_dirs):
+        """Find a file: explicit dir > same folder > fallback dirs."""
+        if explicit_dir is not None:
+            p = explicit_dir / filename
+            if p.exists():
+                return p
+            sys.exit(f"{filename} not found: {p}")
+        # Same folder as this script
+        if (HERE / filename).exists():
+            return HERE / filename
+        # Fallback search paths
+        for d in fallback_dirs:
+            p = d / filename
+            if p.exists():
+                return p
+        tried = [str(HERE)] + [str(d) for d in fallback_dirs]
+        sys.exit(f"{filename} not found in: {', '.join(tried)}")
 
-    if not gptp_ext_path.exists():
-        sys.exit(f"gPTP extractor not found: {gptp_ext_path}")
-    if not frer_ext_path.exists():
-        sys.exit(f"FRER extractor not found: {frer_ext_path}")
-    if not frer_streams.exists():
-        sys.exit(f"frer_streams.json not found: {frer_streams}")
+    gptp_ext_path = _find("extract_features_v2.py", a.gptp_dir,
+                          [(HERE / "..").resolve()])
+    frer_ext_path = _find("frer_extract.py", a.frer_dir,
+                          [(HERE / "..").resolve(),
+                           (HERE / "../../../FRER/topology5").resolve()])
+    frer_streams  = _find("frer_streams.json", a.frer_dir,
+                          [(HERE / "..").resolve(),
+                           (HERE / "../../../FRER/topology5").resolve()])
 
     meta = _build_combined_meta()
 

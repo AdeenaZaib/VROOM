@@ -6,18 +6,16 @@ Runs all Combined_* configs defined in combined.ini. Each simulation produces
 both .vec files (for gPTP feature extraction) and .frer.csv files (for FRER
 feature extraction) from the same run.
 
-Must run from the FRER/topology5 directory (needs compiled NED modules):
-  cd /path/to/FRER/topology5
-  python3 ../../GPTP/topology5/combined/run_combined.py
+Lives in the flat fyp/ folder alongside gPTP files. Simulations are executed
+inside the FRER/topology5 directory (needs compiled FrerProbeMerger / RobustGptp
+NED modules), but configs and results stay in the fyp/ folder.
 
-Or specify paths explicitly:
-  python3 run_combined.py --frer-dir /path/to/FRER/topology5
-
-Usage:
+Usage (from the fyp/ folder):
   python3 run_combined.py                      # all configs, 4 jobs
   python3 run_combined.py --jobs 2             # limit parallelism
   python3 run_combined.py --configs Combined_Benign Combined_Drift_2000
   python3 run_combined.py --dry-run            # print commands only
+  python3 run_combined.py --frer-dir /other/path/to/FRER/topology5
 """
 import argparse, json, os, shutil, subprocess, sys, time
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -25,49 +23,69 @@ from pathlib import Path
 
 # ---- paths ----
 HERE = Path(__file__).resolve().parent
-DEFAULT_FRER_DIR = (HERE / "../../../FRER/topology5").resolve()
 
-# INET root (adjust to your setup)
+# FRER NED modules live in the frer/ subfolder alongside this script.
+DEFAULT_FRER_DIR = HERE / "frer"
+
+# INET root — auto-detect from sibling folders, or set INET_ROOT env var.
+_INET_CANDIDATES = [
+    HERE / "../inet-4.7.0",
+    HERE / "../inet4.7",
+]
 INET_ROOT = os.environ.get("INET_ROOT",
-    os.path.expanduser("~/omnetpp-6.4.0/samples/inet4.7"))
+    str(next((p.resolve() for p in _INET_CANDIDATES if p.exists()),
+             _INET_CANDIDATES[0].resolve())))
 
 # ---- combined configs and their seeds ----
 # Config name -> number of repetitions (seeds 0..n-1)
-# Seeds 0/1/2 correspond to different BER levels via FrerOff_Traffic.
+# Seeds 0..4 correspond to different BER levels via FrerOff_Traffic.
 
 GPTP_ATTACK_CONFIGS = {
     # Benign
-    "Combined_Benign":        3,
-    # Drift (5 strengths × 3 seeds)
-    "Combined_Drift_100":     3,
-    "Combined_Drift_200":     3,
-    "Combined_Drift_500":     3,
-    "Combined_Drift_1000":    3,
-    "Combined_Drift_2000":    3,
-    # Delay (5 strengths × 3 seeds)
-    "Combined_Delay_200ns":   3,
-    "Combined_Delay_500ns":   3,
-    "Combined_Delay_1000ns":  3,
-    "Combined_Delay_5000ns":  3,
-    "Combined_Delay_20000ns": 3,
-    # Starvation (5 strengths × 3 seeds)
-    "Combined_Starve_250ms":  3,
-    "Combined_Starve_500ms":  3,
-    "Combined_Starve_1000ms": 3,
-    "Combined_Starve_2000ms": 3,
-    "Combined_Starve_4000ms": 3,
+    "Combined_Benign":        5,
+    # Drift (5 strengths × 5 seeds)
+    "Combined_Drift_100":     5,
+    "Combined_Drift_200":     5,
+    "Combined_Drift_500":     5,
+    "Combined_Drift_1000":    5,
+    "Combined_Drift_2000":    5,
+    # Delay (5 strengths × 5 seeds)
+    "Combined_Delay_200ns":   5,
+    "Combined_Delay_500ns":   5,
+    "Combined_Delay_1000ns":  5,
+    "Combined_Delay_5000ns":  5,
+    "Combined_Delay_20000ns": 5,
+    # Starvation (5 strengths × 5 seeds)
+    "Combined_Starve_250ms":  5,
+    "Combined_Starve_500ms":  5,
+    "Combined_Starve_1000ms": 5,
+    "Combined_Starve_2000ms": 5,
+    "Combined_Starve_4000ms": 5,
 }
 
 # FRER attacks use OMNeT++ iteration variables, so "seeds" are repetitions
 # within each (member, strength) combo. Total runs:
-#   Combined_FrerSuppress: 10 members × 3 p-values × 3 seeds = 90
-#   Combined_FrerDelay:     5 members × 4 delays   × 3 seeds = 60
+#   Combined_FrerSuppress: 10 members × 3 p-values × 5 seeds = 150
+#   Combined_FrerDelay:     5 members × 4 delays   × 5 seeds = 100
 FRER_ATTACK_CONFIGS = {
     "Combined_FrerSuppress": None,  # seeds managed by iteration vars
     "Combined_FrerDelay":    None,
 }
 
 ALL_CONFIGS = {**GPTP_ATTACK_CONFIGS, **FRER_ATTACK_CONFIGS}
+
+# ---- local executable ----
+def _find_local_exe(run_dir):
+    """Find the compiled executable under out/ (built by opp_makemake + make)."""
+    out = Path(run_dir) / "out"
+    # Try common OMNeT++ build subdirectories
+    for subdir in ("clang-release", "gcc-release", "clang-debug", "gcc-debug"):
+        # Executable name matches the folder name (fyp)
+        candidate = out / subdir / run_dir.name
+        if candidate.exists():
+            return candidate
+    # Fallback: use opp_run_release and hope modules are linked
+    return shutil.which("opp_run_release") or "opp_run_release"
 
 # ---- status tracking ----
 STATUS_DIR = "combined_status"
@@ -85,8 +103,14 @@ def run_one(config, seed, frer_dir, ini_path, result_dir, dry_run=False):
             return (config, seed, True, "skipped (done)")
 
     inet = Path(INET_ROOT).expanduser()
+    # Run from the ini file's directory (fyp/).
+    # NED modules (FrerProbeMerger, RobustGptp, ZonalRingTopology) are in fyp/ root.
+    # Use the locally compiled executable (includes FRER C++ modules) instead of
+    # opp_run_release, which doesn't know about FrerProbeMerger / RobustGptp.
+    run_dir = ini_path.parent
+    local_exe = _find_local_exe(run_dir)
     cmd = [
-        "opp_run_release", "-u", "Cmdenv",
+        str(local_exe), "-u", "Cmdenv",
         "-c", config, "-r", str(seed),
         "-n", f".:{inet}/src",
         "-l", f"{inet}/src/INET",
@@ -101,7 +125,7 @@ def run_one(config, seed, frer_dir, ini_path, result_dir, dry_run=False):
     status_file.write_text(json.dumps({"status": "running", "t0": time.time()}))
 
     try:
-        r = subprocess.run(cmd, cwd=str(frer_dir), capture_output=True,
+        r = subprocess.run(cmd, cwd=str(run_dir), capture_output=True,
                            text=True, timeout=600)
         if r.returncode != 0:
             status_file.write_text(json.dumps({
@@ -119,11 +143,13 @@ def run_one(config, seed, frer_dir, ini_path, result_dir, dry_run=False):
 def count_runs_for_config(config, frer_dir, ini_path):
     """Use opp_run to count how many runs a config has (for FRER iteration vars)."""
     inet = Path(INET_ROOT).expanduser()
+    run_dir = ini_path.parent
     try:
+        local_exe = _find_local_exe(ini_path.parent)
         r = subprocess.run(
-            ["opp_run_release", "-x", config, "-q", "numruns",
+            [str(local_exe), "-x", config, "-q", "numruns",
              "-n", f".:{inet}/src", str(ini_path)],
-            cwd=str(frer_dir), capture_output=True, text=True, timeout=30)
+            cwd=str(run_dir), capture_output=True, text=True, timeout=30)
         return int(r.stdout.strip()) if r.returncode == 0 else 0
     except Exception:
         return 0
@@ -134,7 +160,7 @@ def main():
     ap.add_argument("--frer-dir", type=Path, default=DEFAULT_FRER_DIR,
                     help=f"FRER/topology5 directory (default: {DEFAULT_FRER_DIR})")
     ap.add_argument("--result-dir", default=str(HERE / "results"),
-                    help="where to write results (default: combined/results)")
+                    help="where to write results (default: fyp/results)")
     ap.add_argument("--jobs", "-j", type=int, default=4)
     ap.add_argument("--configs", nargs="+", default=None,
                     help="run only these configs (default: all)")
