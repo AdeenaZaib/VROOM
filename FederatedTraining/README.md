@@ -27,13 +27,17 @@ Each automotive zone (Central, Front-Left, Front-Right, Rear-Left, Rear-Right) a
 
 ### Classes
 
-| Label | Attack Type  | Description                              |
-|-------|-------------|------------------------------------------|
-| 0     | Benign      | Normal TSN traffic                       |
-| 1     | Delay       | gPTP delay manipulation attack           |
-| 2     | Drift       | gPTP drift injection attack              |
-| 3     | Starvation  | FRER stream starvation attack            |
-| 4     | Redundancy  | FRER redundancy exploitation attack      |
+The simulation produces 5 attack types across two TSN protocols. The unified `attack_label` groups them into 5 classes:
+
+| Label | Class Name   | Protocol | Attack(s)                                                        |
+|-------|-------------|----------|------------------------------------------------------------------|
+| 0     | Benign      | —        | Normal TSN traffic (gPTP + FRER active, no attack)               |
+| 1     | Delay       | gPTP     | Asymmetric delay injection on peer-delay path                    |
+| 2     | Drift       | gPTP     | Clock drift manipulation on grandmaster link                     |
+| 3     | Starvation  | gPTP     | Sync/FollowUp starvation (zone stops receiving time sync)        |
+| 4     | Redundancy  | FRER     | Unified label for FRER suppression + FRER delay injection attacks |
+
+> **Note:** FRER has two sub-attack types — **suppression** (dropping redundant frames) and **delay injection** (delaying frames on short/long path) — but both are unified under label 4 in `attack_label`. The sub-type is preserved in the `frer_label` column for finer-grained analysis.
 
 ## Dataset
 
